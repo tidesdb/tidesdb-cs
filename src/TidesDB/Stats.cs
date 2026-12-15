@@ -14,90 +14,85 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using TidesDB.Native;
+
 namespace TidesDB;
 
 /// <summary>
-/// Statistics about a column family.
+/// Statistics about a column family, returned by <see cref="ColumnFamily.GetStats"/>. Memtable
+/// figures are database level and live in <see cref="DbStats"/>.
 /// </summary>
-public sealed record Stats
+public sealed record CfStats
 {
     /// <summary>
-    /// Number of LSM levels.
+    /// Deepest level that currently holds an SSTable (0 for a family with nothing flushed).
     /// </summary>
     public int NumLevels { get; init; }
 
     /// <summary>
-    /// Current memtable size in bytes.
+    /// A copy of the column family configuration.
     /// </summary>
-    public ulong MemtableSize { get; init; }
+    public ColumnFamilyConfig Config { get; init; } = ColumnFamilyConfig.Default;
 
     /// <summary>
-    /// Size of each level in bytes.
+    /// On-disk size of each level in bytes; index 0 is L1. Has <see cref="NumLevels"/> entries.
     /// </summary>
     public ulong[] LevelSizes { get; init; } = [];
 
     /// <summary>
-    /// Number of SSTables in each level.
+    /// SSTable count of each level.
     /// </summary>
     public int[] LevelNumSstables { get; init; } = [];
 
     /// <summary>
-    /// Number of keys in each level.
+    /// Key count of each level.
     /// </summary>
     public ulong[] LevelKeyCounts { get; init; } = [];
 
     /// <summary>
-    /// Column family configuration.
+    /// Tombstone count of each level.
     /// </summary>
-    public ColumnFamilyConfig? Config { get; init; }
+    public ulong[] LevelTombstoneCounts { get; init; } = [];
 
     /// <summary>
-    /// Total keys across memtable and all SSTables.
+    /// Sum of each SSTable's distinct key count. Add <see cref="UnflushedKeyCount"/> for what is
+    /// still in memory.
     /// </summary>
     public ulong TotalKeys { get; init; }
 
     /// <summary>
-    /// Total data size (klog + vlog) in bytes.
+    /// The family's own on-disk size, the sum of its key logs. Separated values live in the shared
+    /// value log, reported as <see cref="DbStats.VlogFileSize"/>.
     /// </summary>
     public ulong TotalDataSize { get; init; }
 
     /// <summary>
-    /// Estimated average key size in bytes.
+    /// Average key length in bytes, over distinct keys.
     /// </summary>
     public double AvgKeySize { get; init; }
 
     /// <summary>
-    /// Estimated average value size in bytes.
+    /// Average value length in bytes, over distinct keys.
     /// </summary>
     public double AvgValueSize { get; init; }
 
     /// <summary>
-    /// Read amplification factor (point lookup cost).
+    /// Point lookup read amplification, the SSTables a worst case get may probe.
     /// </summary>
     public double ReadAmp { get; init; }
 
     /// <summary>
-    /// Block cache hit rate (0.0 to 1.0).
-    /// </summary>
-    public double HitRate { get; init; }
-
-    /// <summary>
-    /// Whether column family uses B+tree format.
-    /// </summary>
-    public bool UseBtree { get; init; }
-
-    /// <summary>
-    /// Total B+tree nodes across all SSTables (only populated if UseBtree=true).
+    /// Total btree nodes across the column family.
     /// </summary>
     public ulong BtreeTotalNodes { get; init; }
 
     /// <summary>
-    /// Maximum tree height across all SSTables (only populated if UseBtree=true).
+    /// Maximum btree height.
     /// </summary>
     public uint BtreeMaxHeight { get; init; }
 
     /// <summary>
-    /// Average tree height across all SSTables (only populated if UseBtree=true).
+    /// Average btree height.
     /// </summary>
     public double BtreeAvgHeight { get; init; }
 
@@ -107,64 +102,115 @@ public sealed record Stats
     public ulong TotalTombstones { get; init; }
 
     /// <summary>
-    /// Ratio of total tombstones to total keys (0.0 if no keys). Range [0.0, 1.0].
+    /// Ratio of total tombstones to total keys (0.0 if no keys).
     /// </summary>
     public double TombstoneRatio { get; init; }
 
     /// <summary>
-    /// Tombstone count per level (parallels <see cref="LevelKeyCounts"/>).
-    /// </summary>
-    public ulong[] LevelTombstoneCounts { get; init; } = [];
-
-    /// <summary>
-    /// Worst per-SSTable tombstone density observed in the column family. Range [0.0, 1.0].
+    /// Worst per SSTable tombstone density observed in the column family.
     /// </summary>
     public double MaxSstDensity { get; init; }
 
     /// <summary>
-    /// 1-based level index where <see cref="MaxSstDensity"/> was observed (0 if none).
+    /// 1-based level where <see cref="MaxSstDensity"/> was observed (0 if none).
     /// </summary>
     public int MaxSstDensityLevel { get; init; }
 
     /// <summary>
-    /// Framed bytes appended to this column family's WAL (0 in unified memtable mode).
-    /// Lifetime since open. Divide write totals by <see cref="UserBytesWritten"/> for write amplification.
+    /// This family's attributed share of the shared write-ahead log, the encoded size of its own
+    /// entries. The database level figure of the same name is the measured one.
     /// </summary>
     public ulong WalBytesWritten { get; init; }
 
     /// <summary>
-    /// On-disk bytes this column family's flushes wrote to L0 SSTables (lifetime since open).
+    /// On-disk bytes this column family's flushes wrote to L1.
     /// </summary>
     public ulong FlushBytesWritten { get; init; }
 
     /// <summary>
-    /// On-disk bytes this column family's compactions wrote (lifetime since open).
+    /// On-disk bytes this column family's compactions wrote.
     /// </summary>
     public ulong CompactionBytesWritten { get; init; }
 
     /// <summary>
-    /// On-disk bytes this column family's compactions read as input (lifetime since open).
+    /// On-disk bytes this column family's compactions read as input.
     /// </summary>
     public ulong CompactionBytesRead { get; init; }
 
     /// <summary>
-    /// Logical key+value bytes committed to this column family (write-amplification denominator).
+    /// Logical key and value bytes committed to this column family.
     /// </summary>
     public ulong UserBytesWritten { get; init; }
 
     /// <summary>
-    /// Number of flushed SSTables produced by this column family (lifetime since open).
-    /// </summary>
-    public ulong FlushCount { get; init; }
-
-    /// <summary>
-    /// Number of compaction output SSTables produced by this column family (lifetime since open).
+    /// Compactions this column family has run.
     /// </summary>
     public ulong CompactionCount { get; init; }
+
+    /// <summary>
+    /// Distinct keys resident in the shared memtables for this column family and not yet in any
+    /// SSTable.
+    /// </summary>
+    public ulong UnflushedKeyCount { get; init; }
+
+    /// <summary>
+    /// Memory this family's bloom filter directories hold outside the block cache. Zero until a
+    /// table is first probed.
+    /// </summary>
+    public ulong FilterResidentBytes { get; init; }
+
+    internal static unsafe CfStats FromNative(NativeCfStats n)
+    {
+        int levels = Math.Clamp(n.NumLevels, 0, NativeConstants.MaxLevels);
+        var levelSizes = new ulong[levels];
+        var levelNumSstables = new int[levels];
+        var levelKeyCounts = new ulong[levels];
+        var levelTombstoneCounts = new ulong[levels];
+
+        nuint* sizes = &n.LevelSize0;
+        for (int i = 0; i < levels; i++)
+        {
+            levelSizes[i] = sizes[i];
+            levelNumSstables[i] = n.LevelNumSstables[i];
+            levelKeyCounts[i] = n.LevelKeyCounts[i];
+            levelTombstoneCounts[i] = n.LevelTombstoneCounts[i];
+        }
+
+        return new CfStats
+        {
+            NumLevels = n.NumLevels,
+            Config = ColumnFamilyConfig.FromNative(n.Config),
+            LevelSizes = levelSizes,
+            LevelNumSstables = levelNumSstables,
+            LevelKeyCounts = levelKeyCounts,
+            LevelTombstoneCounts = levelTombstoneCounts,
+            TotalKeys = n.TotalKeys,
+            TotalDataSize = n.TotalDataSize,
+            AvgKeySize = n.AvgKeySize,
+            AvgValueSize = n.AvgValueSize,
+            ReadAmp = n.ReadAmp,
+            BtreeTotalNodes = n.BtreeTotalNodes,
+            BtreeMaxHeight = n.BtreeMaxHeight,
+            BtreeAvgHeight = n.BtreeAvgHeight,
+            TotalTombstones = n.TotalTombstones,
+            TombstoneRatio = n.TombstoneRatio,
+            MaxSstDensity = n.MaxSstDensity,
+            MaxSstDensityLevel = n.MaxSstDensityLevel,
+            WalBytesWritten = n.WalBytesWritten,
+            FlushBytesWritten = n.FlushBytesWritten,
+            CompactionBytesWritten = n.CompactionBytesWritten,
+            CompactionBytesRead = n.CompactionBytesRead,
+            UserBytesWritten = n.UserBytesWritten,
+            CompactionCount = n.CompactionCount,
+            UnflushedKeyCount = n.UnflushedKeyCount,
+            FilterResidentBytes = n.FilterResidentBytes
+        };
+    }
 }
 
 /// <summary>
-/// Aggregate statistics across the entire database instance.
+/// Database level statistics, returned by <see cref="TidesDb.GetDbStats"/>. The memtable, the value
+/// log and the MVCC clock are shared, so their figures live here.
 /// </summary>
 public sealed class DbStats
 {
@@ -174,59 +220,45 @@ public sealed class DbStats
     public int NumColumnFamilies { get; init; }
 
     /// <summary>
-    /// System total memory.
+    /// Immutable memtables awaiting flush (the L0 queue depth).
     /// </summary>
-    public ulong TotalMemory { get; init; }
+    public int ImmutableMemtableCount { get; init; }
 
     /// <summary>
-    /// System available memory at open time.
+    /// Compaction jobs queued for the worker pool.
     /// </summary>
-    public ulong AvailableMemory { get; init; }
+    public int CompactionPendingCount { get; init; }
 
     /// <summary>
-    /// Resolved memory limit (auto or configured).
-    /// </summary>
-    public ulong ResolvedMemoryLimit { get; init; }
-
-    /// <summary>
-    /// Current memory pressure (0=normal, 1=elevated, 2=high, 3=critical).
-    /// </summary>
-    public int MemoryPressureLevel { get; init; }
-
-    /// <summary>
-    /// Number of pending flush operations (queued + in-flight).
-    /// </summary>
-    public int FlushPendingCount { get; init; }
-
-    /// <summary>
-    /// Total bytes in active memtables across all CFs.
-    /// </summary>
-    public long TotalMemtableBytes { get; init; }
-
-    /// <summary>
-    /// Total immutable memtables across all CFs.
-    /// </summary>
-    public int TotalImmutableCount { get; init; }
-
-    /// <summary>
-    /// Total SSTables across all CFs and levels.
+    /// Total SSTables across every column family and level.
     /// </summary>
     public int TotalSstableCount { get; init; }
 
     /// <summary>
-    /// Total data size (klog + vlog) across all CFs.
+    /// On-disk key log bytes across every column family. The value log is reported separately as
+    /// <see cref="VlogFileSize"/>.
     /// </summary>
     public ulong TotalDataSizeBytes { get; init; }
 
     /// <summary>
-    /// Number of currently open SSTable file handles.
+    /// Currently open SSTable file handles.
     /// </summary>
     public int NumOpenSstables { get; init; }
 
     /// <summary>
-    /// Current global sequence number.
+    /// Current global sequence number (the MVCC clock).
     /// </summary>
     public ulong GlobalSeq { get; init; }
+
+    /// <summary>
+    /// The oldest frozen snapshot any live transaction holds, at repeatable read and stronger.
+    /// </summary>
+    public ulong MinSnapshotSeq { get; init; }
+
+    /// <summary>
+    /// Live registered transactions, read committed and stronger.
+    /// </summary>
+    public int ActiveTxnCount { get; init; }
 
     /// <summary>
     /// Bytes held by in-flight transactions.
@@ -234,148 +266,194 @@ public sealed class DbStats
     public long TxnMemoryBytes { get; init; }
 
     /// <summary>
-    /// Number of pending compaction tasks.
+    /// Transactions committed since the database opened, single phase and phase two together.
     /// </summary>
-    public ulong CompactionQueueSize { get; init; }
+    public ulong TxnCommits { get; init; }
 
     /// <summary>
-    /// Number of pending flush tasks in queue.
+    /// Commits and prepares refused with <see cref="ErrorCode.Conflict"/> since the database opened.
     /// </summary>
-    public ulong FlushQueueSize { get; init; }
+    public ulong TxnConflicts { get; init; }
 
     /// <summary>
-    /// Whether unified memtable mode is active.
+    /// Memory the active memtable occupies, the figure <see cref="Config.MemtableWriteBufferSize"/>
+    /// is compared against.
     /// </summary>
-    public bool UnifiedMemtableEnabled { get; init; }
+    public ulong MemtableBytes { get; init; }
 
     /// <summary>
-    /// Bytes in unified active memtable.
+    /// Whether an immutable memtable is queued or flushing.
     /// </summary>
-    public long UnifiedMemtableBytes { get; init; }
+    public bool IsFlushing { get; init; }
 
     /// <summary>
-    /// Number of unified immutable memtables.
+    /// Next column family id to be assigned.
     /// </summary>
-    public int UnifiedImmutableCount { get; init; }
+    public uint NextCfIndex { get; init; }
 
     /// <summary>
-    /// Whether unified memtable is currently flushing/rotating.
+    /// Generation of the write-ahead log the active memtable appends to.
     /// </summary>
-    public bool UnifiedIsFlushing { get; init; }
+    public ulong WalGeneration { get; init; }
 
     /// <summary>
-    /// Next CF index to be assigned in unified mode.
-    /// </summary>
-    public uint UnifiedNextCfIndex { get; init; }
-
-    /// <summary>
-    /// Current unified WAL generation counter.
-    /// </summary>
-    public ulong UnifiedWalGeneration { get; init; }
-
-    /// <summary>
-    /// Whether object store mode is active.
-    /// </summary>
-    public bool ObjectStoreEnabled { get; init; }
-
-    /// <summary>
-    /// Connector name ("s3", "gcs", "fs", etc.), or null if not using object store.
-    /// </summary>
-    public string? ObjectStoreConnector { get; init; }
-
-    /// <summary>
-    /// Current local file cache usage in bytes.
-    /// </summary>
-    public ulong LocalCacheBytesUsed { get; init; }
-
-    /// <summary>
-    /// Configured maximum local cache size in bytes.
-    /// </summary>
-    public ulong LocalCacheBytesMax { get; init; }
-
-    /// <summary>
-    /// Number of files tracked in local cache.
-    /// </summary>
-    public int LocalCacheNumFiles { get; init; }
-
-    /// <summary>
-    /// Highest WAL generation confirmed uploaded.
-    /// </summary>
-    public ulong LastUploadedGeneration { get; init; }
-
-    /// <summary>
-    /// Number of pending upload jobs in the queue.
-    /// </summary>
-    public ulong UploadQueueDepth { get; init; }
-
-    /// <summary>
-    /// Lifetime count of objects uploaded to object store.
-    /// </summary>
-    public ulong TotalUploads { get; init; }
-
-    /// <summary>
-    /// Lifetime count of permanently failed uploads (after all retries).
-    /// </summary>
-    public ulong TotalUploadFailures { get; init; }
-
-    /// <summary>
-    /// Whether running in read-only replica mode.
-    /// </summary>
-    public bool ReplicaMode { get; init; }
-
-    /// <summary>
-    /// Single-writer fencing (object store mode): the lease epoch this primary currently holds
-    /// (0 when not a primary or holding no lease). Advances on a successful promotion.
-    /// </summary>
-    public ulong PrimaryEpoch { get; init; }
-
-    /// <summary>
-    /// Single-writer fencing (object store mode): the highest lease epoch this node has observed
-    /// in the store. A replica tracks the active primary's epoch here.
-    /// </summary>
-    public ulong SeenEpoch { get; init; }
-
-    /// <summary>
-    /// Framed bytes appended to the shared unified WAL (0 if unified memtable mode is off).
-    /// Lifetime since open.
-    /// </summary>
-    public ulong UwalBytesWritten { get; init; }
-
-    /// <summary>
-    /// Per-CF WAL bytes summed across all column families (lifetime since open).
-    /// </summary>
-    public ulong WalBytesWritten { get; init; }
-
-    /// <summary>
-    /// Flush output bytes summed across all column families (lifetime since open).
-    /// </summary>
-    public ulong FlushBytesWritten { get; init; }
-
-    /// <summary>
-    /// Compaction output bytes summed across all column families (lifetime since open).
-    /// </summary>
-    public ulong CompactionBytesWritten { get; init; }
-
-    /// <summary>
-    /// Compaction input bytes summed across all column families (lifetime since open).
-    /// </summary>
-    public ulong CompactionBytesRead { get; init; }
-
-    /// <summary>
-    /// Logical committed bytes summed across all column families (write-amplification denominator).
-    /// Db-wide write amplification = (Uwal + Wal + Flush + Compaction bytes written) / UserBytesWritten.
-    /// </summary>
-    public ulong UserBytesWritten { get; init; }
-
-    /// <summary>
-    /// Flushed SSTables summed across all column families (lifetime since open).
+    /// SSTables flushed across every column family.
     /// </summary>
     public ulong FlushCount { get; init; }
 
     /// <summary>
-    /// Compaction output SSTables summed across all column families (lifetime since open).
+    /// Compactions run across every column family.
     /// </summary>
     public ulong CompactionCount { get; init; }
+
+    /// <summary>
+    /// Flush output bytes summed across every column family.
+    /// </summary>
+    public ulong FlushBytesWritten { get; init; }
+
+    /// <summary>
+    /// Compaction output bytes summed across every column family.
+    /// </summary>
+    public ulong CompactionBytesWritten { get; init; }
+
+    /// <summary>
+    /// Compaction input bytes summed across every column family.
+    /// </summary>
+    public ulong CompactionBytesRead { get; init; }
+
+    /// <summary>
+    /// Framed write-ahead log bytes, measured at the append.
+    /// </summary>
+    public ulong WalBytesWritten { get; init; }
+
+    /// <summary>
+    /// Logical committed bytes summed across every column family (the write amplification
+    /// denominator).
+    /// </summary>
+    public ulong UserBytesWritten { get; init; }
+
+    /// <summary>
+    /// Total value log file size in bytes.
+    /// </summary>
+    public ulong VlogFileSize { get; init; }
+
+    /// <summary>
+    /// Values currently indexed in the value log.
+    /// </summary>
+    public ulong VlogValueCount { get; init; }
+
+    /// <summary>
+    /// Uncompressed length the indexed values represent, reachable or not.
+    /// </summary>
+    public ulong VlogUsedBytes { get; init; }
+
+    /// <summary>
+    /// On-disk length the indexed values occupy.
+    /// </summary>
+    public ulong VlogStoredBytes { get; init; }
+
+    /// <summary>
+    /// Value log bytes the live SSTables still reference.
+    /// </summary>
+    public ulong VlogLiveBytes { get; init; }
+
+    /// <summary>
+    /// Value log segment files currently open, the one taking appends included.
+    /// </summary>
+    public ulong VlogSegmentCount { get; init; }
+
+    /// <summary>
+    /// Value log bytes ever appended, reclamation rewrites included.
+    /// </summary>
+    public ulong VlogBytesWritten { get; init; }
+
+    /// <summary>
+    /// Value log bytes beyond what the live values account for, the space a reclaim could recover.
+    /// </summary>
+    public ulong VlogDeadBytes { get; init; }
+
+    /// <summary>
+    /// Value log reclaims attempted.
+    /// </summary>
+    public ulong VlogReclaimCalls { get; init; }
+
+    /// <summary>
+    /// Value log reclaim passes that drained a segment.
+    /// </summary>
+    public ulong VlogReclaimPasses { get; init; }
+
+    /// <summary>
+    /// Value log segment files a reclaim has unlinked.
+    /// </summary>
+    public ulong VlogSegmentsRetired { get; init; }
+
+    /// <summary>
+    /// Sealed segments holding so little live data that draining them would free most of a file.
+    /// </summary>
+    public ulong VlogSegmentsDrainable { get; init; }
+
+    /// <summary>
+    /// Commits the L0 admission policy made dwell before admitting.
+    /// </summary>
+    public ulong WritesThrottled { get; init; }
+
+    /// <summary>
+    /// Commits the L0 admission policy made wait for the flush queue to drain.
+    /// </summary>
+    public ulong WritesBlocked { get; init; }
+
+    /// <summary>
+    /// Total microseconds commits were held in L0 admission.
+    /// </summary>
+    public ulong WriteStallUs { get; init; }
+
+    /// <summary>
+    /// Commits admitted only because the admission wait ceiling expired.
+    /// </summary>
+    public ulong WriteStallCeilingHits { get; init; }
+
+    internal static DbStats FromNative(in NativeDbStats n) => new()
+    {
+        NumColumnFamilies = n.NumColumnFamilies,
+        ImmutableMemtableCount = n.ImmutableMemtableCount,
+        CompactionPendingCount = n.CompactionPendingCount,
+        TotalSstableCount = n.TotalSstableCount,
+        TotalDataSizeBytes = n.TotalDataSizeBytes,
+        NumOpenSstables = n.NumOpenSstables,
+        GlobalSeq = n.GlobalSeq,
+        MinSnapshotSeq = n.MinSnapshotSeq,
+        ActiveTxnCount = n.ActiveTxnCount,
+        TxnMemoryBytes = n.TxnMemoryBytes,
+        TxnCommits = n.TxnCommits,
+        TxnConflicts = n.TxnConflicts,
+        MemtableBytes = n.MemtableBytes,
+        IsFlushing = n.IsFlushing != 0,
+        NextCfIndex = n.NextCfIndex,
+        WalGeneration = n.WalGeneration,
+        FlushCount = n.FlushCount,
+        CompactionCount = n.CompactionCount,
+        FlushBytesWritten = n.FlushBytesWritten,
+        CompactionBytesWritten = n.CompactionBytesWritten,
+        CompactionBytesRead = n.CompactionBytesRead,
+        WalBytesWritten = n.WalBytesWritten,
+        UserBytesWritten = n.UserBytesWritten,
+        VlogFileSize = n.VlogFileSize,
+        VlogValueCount = n.VlogValueCount,
+        VlogUsedBytes = n.VlogUsedBytes,
+        VlogStoredBytes = n.VlogStoredBytes,
+        VlogLiveBytes = n.VlogLiveBytes,
+        VlogSegmentCount = n.VlogSegmentCount,
+        VlogBytesWritten = n.VlogBytesWritten,
+        VlogDeadBytes = n.VlogDeadBytes,
+        VlogReclaimCalls = n.VlogReclaimCalls,
+        VlogReclaimPasses = n.VlogReclaimPasses,
+        VlogSegmentsRetired = n.VlogSegmentsRetired,
+        VlogSegmentsDrainable = n.VlogSegmentsDrainable,
+        WritesThrottled = n.WritesThrottled,
+        WritesBlocked = n.WritesBlocked,
+        WriteStallUs = n.WriteStallUs,
+        WriteStallCeilingHits = n.WriteStallCeilingHits
+    };
 }
 
 /// <summary>
@@ -417,4 +495,154 @@ public sealed class CacheStats
     /// Number of cache partitions.
     /// </summary>
     public ulong NumPartitions { get; init; }
+}
+
+/// <summary>
+/// How much waiting one stall reason accounted for since the database opened.
+/// </summary>
+/// <param name="Count">How many times a thread waited here.</param>
+/// <param name="TotalUs">The summed wait in microseconds.</param>
+/// <param name="MaxUs">The longest single wait in microseconds.</param>
+public readonly record struct StallStat(ulong Count, ulong TotalUs, ulong MaxUs);
+
+/// <summary>
+/// Where writers have been made to wait since the database opened, returned by
+/// <see cref="TidesDb.GetStallStats"/>.
+/// </summary>
+public sealed class StallStats
+{
+    private readonly StallStat[] _reasons;
+
+    internal StallStats(in NativeStallStats n)
+    {
+        _reasons =
+        [
+            From(n.WalAppend),
+            From(n.RotateLock),
+            From(n.RotateWork),
+            From(n.Admission),
+            From(n.ManifestCommit)
+        ];
+    }
+
+    /// <summary>
+    /// The totals for one reason.
+    /// </summary>
+    public StallStat this[StallReason reason] => _reasons[(int)reason];
+
+    /// <summary>
+    /// Every reason with its totals, in enum order.
+    /// </summary>
+    public IReadOnlyDictionary<StallReason, StallStat> All =>
+        Enum.GetValues<StallReason>().ToDictionary(r => r, r => _reasons[(int)r]);
+
+    private static StallStat From(in NativeStallStat s) => new(s.Count, s.TotalUs, s.MaxUs);
+}
+
+/// <summary>
+/// What one class of file asked of the device since the database opened.
+/// </summary>
+/// <param name="Ops">Writes issued.</param>
+/// <param name="Bytes">Bytes written.</param>
+/// <param name="TotalUs">The summed time inside those writes in microseconds.</param>
+/// <param name="MaxUs">The slowest single write in microseconds.</param>
+public readonly record struct IoStat(ulong Ops, ulong Bytes, ulong TotalUs, ulong MaxUs);
+
+/// <summary>
+/// What each class of file asked of the device, returned by <see cref="TidesDb.GetIoStats"/>. Only
+/// files opened through the engine's descriptor manager are counted.
+/// </summary>
+public sealed class IoStats
+{
+    private readonly IoStat[] _classes;
+
+    internal IoStats(in NativeIoStats n)
+    {
+        _classes = [From(n.Sstable), From(n.Wal), From(n.Vlog)];
+    }
+
+    /// <summary>
+    /// The totals for one class.
+    /// </summary>
+    public IoStat this[IoClass ioClass] => _classes[(int)ioClass];
+
+    /// <summary>
+    /// Every class with its totals, in enum order.
+    /// </summary>
+    public IReadOnlyDictionary<IoClass, IoStat> All =>
+        Enum.GetValues<IoClass>().ToDictionary(c => c, c => _classes[(int)c]);
+
+    private static IoStat From(in NativeIoStat s) => new(s.Ops, s.Bytes, s.TotalUs, s.MaxUs);
+}
+
+/// <summary>
+/// What one encoding chain achieved on the data it wrote, returned by
+/// <see cref="TidesDb.GetKlogEncodingStats"/> and <see cref="TidesDb.GetVlogEncodingStats"/>.
+/// </summary>
+public sealed class EncodingStats
+{
+    /// <summary>
+    /// The encoding ids in the order applied, empty when the data was stored verbatim. Ids 1 to 4
+    /// are <see cref="CompressionAlgorithm"/> values.
+    /// </summary>
+    public byte[] Ids { get; init; } = [];
+
+    /// <summary>
+    /// What the data amounts to before encoding.
+    /// </summary>
+    public ulong LogicalBytes { get; init; }
+
+    /// <summary>
+    /// What it occupies on disk.
+    /// </summary>
+    public ulong StoredBytes { get; init; }
+
+    /// <summary>
+    /// Values for the value log, SSTables for the key logs.
+    /// </summary>
+    public ulong ItemCount { get; init; }
+
+    /// <summary>
+    /// The realised ratio, logical over stored bytes, or 0 when nothing is stored.
+    /// </summary>
+    public double Ratio => StoredBytes == 0 ? 0 : (double)LogicalBytes / StoredBytes;
+
+    internal static unsafe EncodingStats FromNative(NativeEncodingStats n)
+    {
+        int count = Math.Clamp(n.IdCount, 0, NativeConstants.EncodingPipelineMax);
+        var ids = new byte[count];
+        for (int i = 0; i < count; i++)
+        {
+            ids[i] = n.Ids[i];
+        }
+        return new EncodingStats
+        {
+            Ids = ids,
+            LogicalBytes = n.LogicalBytes,
+            StoredBytes = n.StoredBytes,
+            ItemCount = n.ItemCount
+        };
+    }
+}
+
+/// <summary>
+/// What a query planner needs to know about a key range, returned by
+/// <see cref="ColumnFamily.GetRangeStats"/>.
+/// </summary>
+public sealed class RangeStats
+{
+    /// <summary>
+    /// Sorted runs a scan of the range would merge.
+    /// </summary>
+    public ulong SstablesOverlapping { get; init; }
+
+    /// <summary>
+    /// Live keys the range holds, tombstoned and superseded versions excluded.
+    /// </summary>
+    public ulong EstimatedKeys { get; init; }
+
+    /// <summary>
+    /// True when <see cref="EstimatedKeys"/> was counted rather than estimated from metadata.
+    /// </summary>
+    public bool KeysExact { get; init; }
 }
