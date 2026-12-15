@@ -18,6 +18,28 @@ using System.Runtime.InteropServices;
 
 namespace TidesDB.Native;
 
+// Every struct here mirrors one in tidesdb/db.h field for field and in the same order, so that
+// sequential layout reproduces the C alignment. LayoutTests checks the sizes and offsets.
+
+internal static class NativeConstants
+{
+    // TDB_MAX_CF_NAME_LEN
+    internal const int MaxCfNameLen = 128;
+
+    // TDB_ENCODING_PIPELINE_MAX
+    internal const int EncodingPipelineMax = 8;
+
+    // TDB_MAX_RANGE_BOUND_SIZE
+    internal const int MaxRangeBoundSize = 256;
+
+    // TDB_MAX_LEVELS
+    internal const int MaxLevels = 8;
+
+    // TDB_MAX_ENCODING_CHAINS
+    internal const int MaxEncodingChains = 16;
+}
+
+// tidesdb_config_t
 [StructLayout(LayoutKind.Sequential)]
 internal struct NativeConfig
 {
@@ -29,95 +51,41 @@ internal struct NativeConfig
     public nuint MaxOpenSstables;
     public int LogToFile;
     public nuint LogTruncationAt;
-    public nuint MaxMemoryUsage;
-    public int UnifiedMemtable;
-    public nuint UnifiedMemtableWriteBufferSize;
-    public int UnifiedMemtableSkipListMaxLevel;
-    public float UnifiedMemtableSkipListProbability;
-    public int UnifiedMemtableSyncMode;
-    public ulong UnifiedMemtableSyncIntervalUs;
-    public nint ObjectStore;
-    public nint ObjectStoreConfig;
-    public int MaxConcurrentFlushes;
-    public int FinishCompactionsOnClose;
+    public nuint MemtableWriteBufferSize;
+    public int MemtableSkipListMaxLevel;
+    public float MemtableSkipListProbability;
+    public int MemtableSyncMode;
+    public ulong MemtableSyncIntervalUs;
+    public nuint ValueSeparationThreshold;
+    public nuint VlogSegmentSize;
+    public int MemtableL0QueueStallThreshold;
+    public int MemtableIdleFlushSeconds;
+    public long TxnTimeoutSeconds;
 }
 
-[StructLayout(LayoutKind.Sequential)]
-internal struct NativeObjStoreConfig
-{
-    public nint LocalCachePath;
-    public nuint LocalCacheMaxBytes;
-    public int CacheOnRead;
-    public int CacheOnWrite;
-    public int MaxConcurrentUploads;
-    public int MaxConcurrentDownloads;
-    public nuint MultipartThreshold;
-    public nuint MultipartPartSize;
-    public int SyncManifestToObject;
-    public int ReplicateWal;
-    public int WalUploadSync;
-    public nuint WalSyncThresholdBytes;
-    public int WalSyncOnCommit;
-    public int ReplicaMode;
-    public ulong ReplicaSyncIntervalUs;
-    public int ReplicaReplayWal;
-}
-
-[StructLayout(LayoutKind.Sequential)]
-internal struct NativeObjStoreS3Config
-{
-    public nint Endpoint;
-    public nint Bucket;
-    public nint Prefix;
-    public nint AccessKey;
-    public nint SecretKey;
-    public nint Region;
-    public int UseSsl;
-    public int UsePathStyle;
-    public nint TlsCaPath;
-    public int TlsInsecureSkipVerify;
-    public nuint MultipartThreshold;
-    public nuint MultipartPartSize;
-}
-
+// tidesdb_column_family_config_t
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct NativeColumnFamilyConfig
 {
-    public fixed byte Name[128];
-    public nuint WriteBufferSize;
+    public fixed byte Name[NativeConstants.MaxCfNameLen];
     public nuint LevelSizeRatio;
     public int MinLevels;
     public int DividingLevelOffset;
-    public nuint KlogValueThreshold;
-    public int CompressionAlgo;
+    public int KeepValuesInline;
+    public nuint BtreeKlogBlockSize;
+    public fixed byte EncodingPipeline[NativeConstants.EncodingPipelineMax];
+    public byte EncodingCount;
     public int EnableBloomFilter;
     public double BloomFpr;
-    public int EnableBlockIndexes;
-    public int IndexSampleRatio;
-    public int BlockIndexPrefixLen;
-    public int SyncMode;
-    public ulong SyncIntervalUs;
-    public fixed byte ComparatorName[64];
-    public fixed byte ComparatorCtxStr[256];
-    public nint ComparatorFnCached;
-    public nint ComparatorCtxCached;
-    public int SkipListMaxLevel;
-    public float SkipListProbability;
     public int DefaultIsolationLevel;
-    public ulong MinDiskSpace;
     public int L1FileCountTrigger;
-    public int L0QueueStallThreshold;
     public double TombstoneDensityTrigger;
     public ulong TombstoneDensityMinEntries;
-    public int UseBtree;
     public nint CommitHookFn;
     public nint CommitHookCtx;
-    // reserved field in db.h, retained for struct alignment with the C ABI; always 0
-    public nuint ObjectTargetFileSize;
-    public int ObjectLazyCompaction;
-    public int ObjectPrefetchCompaction;
 }
 
+// tidesdb_commit_op_t
 [StructLayout(LayoutKind.Sequential)]
 internal struct NativeCommitOp
 {
@@ -129,40 +97,47 @@ internal struct NativeCommitOp
     public int IsDelete;
 }
 
+// tidesdb_cf_stats_t. The size_t level_sizes array is spelled out field by field so it keeps the
+// width of size_t on every target; a fixed buffer cannot hold nuint.
 [StructLayout(LayoutKind.Sequential)]
-internal struct NativeStats
+internal unsafe struct NativeCfStats
 {
     public int NumLevels;
-    public nuint MemtableSize;
-    public nint LevelSizes;
-    public nint LevelNumSstables;
-    public nint Config;
+    public NativeColumnFamilyConfig Config;
+    public nuint LevelSize0;
+    public nuint LevelSize1;
+    public nuint LevelSize2;
+    public nuint LevelSize3;
+    public nuint LevelSize4;
+    public nuint LevelSize5;
+    public nuint LevelSize6;
+    public nuint LevelSize7;
+    public fixed int LevelNumSstables[NativeConstants.MaxLevels];
+    public fixed ulong LevelKeyCounts[NativeConstants.MaxLevels];
+    public fixed ulong LevelTombstoneCounts[NativeConstants.MaxLevels];
     public ulong TotalKeys;
     public ulong TotalDataSize;
     public double AvgKeySize;
     public double AvgValueSize;
-    public nint LevelKeyCounts;
     public double ReadAmp;
-    public double HitRate;
-    public int UseBtree;
     public ulong BtreeTotalNodes;
     public uint BtreeMaxHeight;
     public double BtreeAvgHeight;
     public ulong TotalTombstones;
     public double TombstoneRatio;
-    public nint LevelTombstoneCounts;
     public double MaxSstDensity;
     public int MaxSstDensityLevel;
-    // write-amplification counters (lifetime since open, on-disk framed bytes)
     public ulong WalBytesWritten;
     public ulong FlushBytesWritten;
     public ulong CompactionBytesWritten;
     public ulong CompactionBytesRead;
     public ulong UserBytesWritten;
-    public ulong FlushCount;
     public ulong CompactionCount;
+    public ulong UnflushedKeyCount;
+    public ulong FilterResidentBytes;
 }
 
+// tidesdb_cache_stats_t
 [StructLayout(LayoutKind.Sequential)]
 internal struct NativeCacheStats
 {
@@ -175,51 +150,115 @@ internal struct NativeCacheStats
     public nuint NumPartitions;
 }
 
+// tidesdb_encoding_stats_t
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct NativeEncodingStats
+{
+    public fixed byte Ids[NativeConstants.EncodingPipelineMax];
+    public int IdCount;
+    public ulong LogicalBytes;
+    public ulong StoredBytes;
+    public ulong ItemCount;
+}
+
+// tidesdb_db_stats_t
 [StructLayout(LayoutKind.Sequential)]
 internal struct NativeDbStats
 {
     public int NumColumnFamilies;
-    public ulong TotalMemory;
-    public ulong AvailableMemory;
-    public nuint ResolvedMemoryLimit;
-    public int MemoryPressureLevel;
-    public int FlushPendingCount;
-    public long TotalMemtableBytes;
-    public int TotalImmutableCount;
+    public int ImmutableMemtableCount;
+    public int CompactionPendingCount;
     public int TotalSstableCount;
     public ulong TotalDataSizeBytes;
     public int NumOpenSstables;
     public ulong GlobalSeq;
+    public ulong MinSnapshotSeq;
+    public int ActiveTxnCount;
     public long TxnMemoryBytes;
-    public nuint CompactionQueueSize;
-    public nuint FlushQueueSize;
-    public int UnifiedMemtableEnabled;
-    public long UnifiedMemtableBytes;
-    public int UnifiedImmutableCount;
-    public int UnifiedIsFlushing;
-    public uint UnifiedNextCfIndex;
-    public ulong UnifiedWalGeneration;
-    public int ObjectStoreEnabled;
-    public nint ObjectStoreConnector;
-    public nuint LocalCacheBytesUsed;
-    public nuint LocalCacheBytesMax;
-    public int LocalCacheNumFiles;
-    public ulong LastUploadedGeneration;
-    public nuint UploadQueueDepth;
-    public ulong TotalUploads;
-    public ulong TotalUploadFailures;
-    public int ReplicaMode;
-    // single-writer fencing (object-store mode) -- lease epoch held by this primary, and the
-    // highest lease epoch observed by this node
-    public ulong PrimaryEpoch;
-    public ulong SeenEpoch;
-    // write-amplification counters (lifetime since open, on-disk framed bytes)
-    public ulong UwalBytesWritten;
-    public ulong WalBytesWritten;
+    public ulong TxnCommits;
+    public ulong TxnConflicts;
+    public nuint MemtableBytes;
+    public int IsFlushing;
+    public uint NextCfIndex;
+    public ulong WalGeneration;
+    public ulong FlushCount;
+    public ulong CompactionCount;
     public ulong FlushBytesWritten;
     public ulong CompactionBytesWritten;
     public ulong CompactionBytesRead;
+    public ulong WalBytesWritten;
     public ulong UserBytesWritten;
-    public ulong FlushCount;
-    public ulong CompactionCount;
+    public ulong VlogFileSize;
+    public ulong VlogValueCount;
+    public ulong VlogUsedBytes;
+    public ulong VlogStoredBytes;
+    public ulong VlogLiveBytes;
+    public ulong VlogSegmentCount;
+    public ulong VlogBytesWritten;
+    public ulong VlogDeadBytes;
+    public ulong VlogReclaimCalls;
+    public ulong VlogReclaimPasses;
+    public ulong VlogSegmentsRetired;
+    public ulong VlogSegmentsDrainable;
+    public ulong WritesThrottled;
+    public ulong WritesBlocked;
+    public ulong WriteStallUs;
+    public ulong WriteStallCeilingHits;
+}
+
+// tidesdb_stall_stat_t
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeStallStat
+{
+    public ulong Count;
+    public ulong TotalUs;
+    public ulong MaxUs;
+}
+
+// tidesdb_stall_stats_t, one field per tidesdb_stall_reason_t in enum order
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeStallStats
+{
+    public NativeStallStat WalAppend;
+    public NativeStallStat RotateLock;
+    public NativeStallStat RotateWork;
+    public NativeStallStat Admission;
+    public NativeStallStat ManifestCommit;
+}
+
+// tidesdb_io_stat_t
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeIoStat
+{
+    public ulong Ops;
+    public ulong Bytes;
+    public ulong TotalUs;
+    public ulong MaxUs;
+}
+
+// tidesdb_io_stats_t, one field per tidesdb_io_class_t in enum order
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeIoStats
+{
+    public NativeIoStat Sstable;
+    public NativeIoStat Wal;
+    public NativeIoStat Vlog;
+}
+
+// tidesdb_range_stats_t
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeRangeStats
+{
+    public ulong SstablesOverlapping;
+    public ulong EstimatedKeys;
+    public int KeysExact;
+}
+
+// tidesdb_prepared_txn_t
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativePreparedTxn
+{
+    public nint Txn;
+    public nint Xid;
+    public nuint XidSize;
 }
