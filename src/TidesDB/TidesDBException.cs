@@ -74,6 +74,20 @@ public class TidesDBException : Exception
             : $"{message} (code: {(int)errorCode})";
     }
 
+    /// <summary>
+    /// Refuses an isolation level outside the enum with <see cref="ErrorCode.InvalidArgs"/>
+    /// before it reaches the library, which reports such a level as out of memory instead.
+    /// </summary>
+    /// <param name="isolation">The isolation level to check.</param>
+    /// <param name="context">The context for the error message.</param>
+    internal static void ThrowIfInvalidIsolation(IsolationLevel isolation, string context)
+    {
+        if (!Enum.IsDefined(isolation))
+        {
+            throw new TidesDBException(ErrorCode.InvalidArgs, context);
+        }
+    }
+
     internal static void ThrowIfError(int result, string? context = null)
     {
         if (result != 0)

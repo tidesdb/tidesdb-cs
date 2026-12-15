@@ -172,6 +172,7 @@ public sealed class TidesDb : IDisposable
     public Transaction BeginTransaction(IsolationLevel isolation)
     {
         ThrowIfDisposed();
+        TidesDBException.ThrowIfInvalidIsolation(isolation, "failed to begin transaction with isolation");
         var result = NativeMethods.tidesdb_txn_begin_with_isolation(_handle, (int)isolation, out var txnHandle);
         TidesDBException.ThrowIfError(result, "failed to begin transaction with isolation");
         return new Transaction(txnHandle);

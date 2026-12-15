@@ -473,6 +473,28 @@ public class TransactionTests : DatabaseTestBase
         Assert.NotNull(read.Get(cf, B("kept")));
     }
 
+    [Fact]
+    public void IsolationOutsideTheEnum_IsAnInvalidArgument()
+    {
+        var db = OpenDatabase();
+        var cf = CreateCf(db, "cf");
+
+        var above = Assert.Throws<TidesDBException>(() => db.BeginTransaction((IsolationLevel)99));
+        Assert.Equal(ErrorCode.InvalidArgs, above.ErrorCode);
+        var below = Assert.Throws<TidesDBException>(() => db.BeginTransaction((IsolationLevel)(-1)));
+        Assert.Equal(ErrorCode.InvalidArgs, below.ErrorCode);
+
+        using var txn = db.BeginTransaction();
+        txn.Put(cf, B("k"), B("v"));
+        var reset = Assert.Throws<TidesDBException>(() => txn.Reset((IsolationLevel)99));
+        Assert.Equal(ErrorCode.InvalidArgs, reset.ErrorCode);
+        Assert.Equal(TxnState.Active, txn.State);
+        txn.Commit();
+
+        using var read = db.BeginTransaction();
+        Assert.NotNull(read.Get(cf, B("k")));
+    }
+
     // Timeouts and aborts
 
     [Fact]

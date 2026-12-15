@@ -521,6 +521,7 @@ public sealed class Transaction : IDisposable
     public void Reset(IsolationLevel isolation)
     {
         ThrowIfDisposed();
+        TidesDBException.ThrowIfInvalidIsolation(isolation, "failed to reset transaction");
         var result = NativeMethods.tidesdb_txn_reset(_handle, (int)isolation);
         TidesDBException.ThrowIfError(result, "failed to reset transaction");
     }
