@@ -2,21 +2,9 @@
 
 tidesdb-cs is the official C# binding for TidesDB.
 
-TidesDB is a fast and efficient key-value storage engine library written in C. The underlying data structure is based on a log-structured merge-tree (LSM-tree). This C# binding provides a modern, type-safe interface to TidesDB with full support for all features.
+TidesDB is a fast and efficient key-value storage engine library written in C. The underlying data structure is based on a log-structured merge-tree (LSM-tree). This C# binding provides a type-safe, idiomatic .NET interface to TidesDB 10 with full support for all features.
 
-## Features
-
-- MVCC with five isolation levels from READ UNCOMMITTED to SERIALIZABLE
-- Column families (isolated key-value stores with independent configuration)
-- Bidirectional iterators with forward/backward traversal and seek support
-- TTL (time to live) support with automatic key expiration
-- LZ4, LZ4 Fast, ZSTD, Snappy, or no compression
-- Bloom filters with configurable false positive rates
-- Global block CLOCK cache for hot blocks
-- Savepoints for partial transaction rollback
-- Six built-in comparators plus custom registration
-
-For C# usage you can go to the TidesDB C# Reference [here](https://tidesdb.com/reference/csharp/).
+For the C# reference see [doc/csharp.md](doc/csharp.md) or the [TidesDB C# Reference](https://tidesdb.com/docs/v10/bindings/csharp/reference/).
 
 ## License
 

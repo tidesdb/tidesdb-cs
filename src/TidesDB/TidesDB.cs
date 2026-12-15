@@ -15,144 +15,70 @@
 // limitations under the License.
 
 using System.Runtime.InteropServices;
-using System.Text;
 using TidesDB.Native;
 
 namespace TidesDB;
 
 /// <summary>
-/// TidesDB database instance.
+/// TidesDB database instance. A database directory can be open in only one handle at a time; a
+/// second open, from this process or another, fails with <see cref="ErrorCode.Locked"/>. Every
+/// transaction, iterator and snapshot derived from the database must be disposed before it is.
 /// </summary>
 public sealed class TidesDb : IDisposable
 {
     private nint _handle;
     private bool _disposed;
-    private nint _dbPathPtr;
-    private nint _objStorePtr;
-    private nint _objStoreConfigPtr;
-    private nint _localCachePathPtr;
-    private readonly List<GCHandle> _comparatorHandles = new();
+    private readonly List<GCHandle> _hookHandles = new();
+    private readonly object _hookLock = new();
 
-    private TidesDb(nint handle, nint dbPathPtr, nint objStorePtr, nint objStoreConfigPtr, nint localCachePathPtr)
+    private TidesDb(nint handle)
     {
         _handle = handle;
-        _dbPathPtr = dbPathPtr;
-        _objStorePtr = objStorePtr;
-        _objStoreConfigPtr = objStoreConfigPtr;
-        _localCachePathPtr = localCachePathPtr;
     }
 
     /// <summary>
-    /// Opens a TidesDB instance with the given configuration.
+    /// Opens or creates a TidesDB instance with the given configuration, recovering the manifest,
+    /// SSTables and write-ahead log. The configuration is copied, so it need not outlive the call.
+    /// Fails with <see cref="ErrorCode.RootExecution"/> when the process runs as root on a POSIX
+    /// system, and with <see cref="ErrorCode.Locked"/> when another handle holds the directory.
     /// </summary>
     /// <param name="config">The database configuration.</param>
     /// <returns>A new TidesDB instance.</returns>
     public static TidesDb Open(Config config)
     {
-        var dbPathPtr = Marshal.StringToHGlobalAnsi(config.DbPath);
-        var objStorePtr = nint.Zero;
-        var objStoreConfigPtr = nint.Zero;
-        var localCachePathPtr = nint.Zero;
-
+        ArgumentNullException.ThrowIfNull(config);
+        var dbPathPtr = Marshal.StringToCoTaskMemUTF8(config.DbPath);
         try
         {
-            if (config.ObjectStoreConfig is { } osCfg)
-            {
-                objStorePtr = osCfg.ConnectorType switch
-                {
-                    ObjectStoreConnectorType.Filesystem =>
-                        NativeMethods.tidesdb_objstore_fs_create(
-                            osCfg.FsRootDir ?? throw new ArgumentException("FsRootDir is required for filesystem connector")),
-                    ObjectStoreConnectorType.S3 => CreateS3Connector(osCfg),
-                    _ => throw new ArgumentException($"Unknown connector type: {osCfg.ConnectorType}")
-                };
-
-                if (objStorePtr == nint.Zero)
-                    throw new TidesDBException(-1, "failed to create object store connector");
-
-                var nativeOsCfg = NativeMethods.tidesdb_objstore_default_config();
-
-                if (osCfg.LocalCachePath != null)
-                {
-                    localCachePathPtr = Marshal.StringToHGlobalAnsi(osCfg.LocalCachePath);
-                    nativeOsCfg.LocalCachePath = localCachePathPtr;
-                }
-
-                nativeOsCfg.LocalCacheMaxBytes = (nuint)osCfg.LocalCacheMaxBytes;
-                nativeOsCfg.CacheOnRead = osCfg.CacheOnRead ? 1 : 0;
-                nativeOsCfg.CacheOnWrite = osCfg.CacheOnWrite ? 1 : 0;
-                nativeOsCfg.MaxConcurrentUploads = osCfg.MaxConcurrentUploads;
-                nativeOsCfg.MaxConcurrentDownloads = osCfg.MaxConcurrentDownloads;
-                nativeOsCfg.MultipartThreshold = (nuint)osCfg.MultipartThreshold;
-                nativeOsCfg.MultipartPartSize = (nuint)osCfg.MultipartPartSize;
-                nativeOsCfg.SyncManifestToObject = osCfg.SyncManifestToObject ? 1 : 0;
-                nativeOsCfg.ReplicateWal = osCfg.ReplicateWal ? 1 : 0;
-                nativeOsCfg.WalUploadSync = osCfg.WalUploadSync ? 1 : 0;
-                nativeOsCfg.WalSyncThresholdBytes = (nuint)osCfg.WalSyncThresholdBytes;
-                nativeOsCfg.WalSyncOnCommit = osCfg.WalSyncOnCommit ? 1 : 0;
-                nativeOsCfg.ReplicaMode = osCfg.ReplicaMode ? 1 : 0;
-                nativeOsCfg.ReplicaSyncIntervalUs = osCfg.ReplicaSyncIntervalUs;
-                nativeOsCfg.ReplicaReplayWal = osCfg.ReplicaReplayWal ? 1 : 0;
-
-                objStoreConfigPtr = Marshal.AllocHGlobal(Marshal.SizeOf<NativeObjStoreConfig>());
-                Marshal.StructureToPtr(nativeOsCfg, objStoreConfigPtr, false);
-            }
-
-            var nativeConfig = new NativeConfig
-            {
-                DbPath = dbPathPtr,
-                NumFlushThreads = config.NumFlushThreads,
-                NumCompactionThreads = config.NumCompactionThreads,
-                LogLevel = (int)config.LogLevel,
-                BlockCacheSize = (nuint)config.BlockCacheSize,
-                MaxOpenSstables = (nuint)config.MaxOpenSstables,
-                LogToFile = config.LogToFile ? 1 : 0,
-                LogTruncationAt = (nuint)config.LogTruncationAt,
-                MaxMemoryUsage = (nuint)config.MaxMemoryUsage,
-                UnifiedMemtable = config.UnifiedMemtable ? 1 : 0,
-                UnifiedMemtableWriteBufferSize = (nuint)config.UnifiedMemtableWriteBufferSize,
-                UnifiedMemtableSkipListMaxLevel = config.UnifiedMemtableSkipListMaxLevel,
-                UnifiedMemtableSkipListProbability = config.UnifiedMemtableSkipListProbability,
-                UnifiedMemtableSyncMode = (int)config.UnifiedMemtableSyncMode,
-                UnifiedMemtableSyncIntervalUs = config.UnifiedMemtableSyncIntervalUs,
-                ObjectStore = objStorePtr,
-                ObjectStoreConfig = objStoreConfigPtr,
-                MaxConcurrentFlushes = config.MaxConcurrentFlushes,
-                FinishCompactionsOnClose = config.FinishCompactionsOnClose ? 1 : 0
-            };
-
+            var nativeConfig = config.ToNative(dbPathPtr);
             var result = NativeMethods.tidesdb_open(ref nativeConfig, out var dbHandle);
-            if (result != 0)
-                throw new TidesDBException(result, "failed to open database");
-
-            return new TidesDb(dbHandle, dbPathPtr, objStorePtr, objStoreConfigPtr, localCachePathPtr);
+            TidesDBException.ThrowIfError(result, "failed to open database");
+            return new TidesDb(dbHandle);
         }
-        catch
+        finally
         {
-            Marshal.FreeHGlobal(dbPathPtr);
-            if (localCachePathPtr != nint.Zero) Marshal.FreeHGlobal(localCachePathPtr);
-            if (objStoreConfigPtr != nint.Zero) Marshal.FreeHGlobal(objStoreConfigPtr);
-            throw;
+            Marshal.FreeCoTaskMem(dbPathPtr);
         }
     }
 
     /// <summary>
     /// Creates a new column family with the given configuration.
     /// </summary>
-    /// <param name="name">The column family name.</param>
-    /// <param name="config">The column family configuration.</param>
+    /// <param name="name">The column family name, non-empty and shorter than 128 bytes.</param>
+    /// <param name="config">The column family configuration, or null for the defaults.</param>
     public void CreateColumnFamily(string name, ColumnFamilyConfig? config = null)
     {
         ThrowIfDisposed();
         config ??= ColumnFamilyConfig.Default;
 
-        var nativeConfig = CreateNativeColumnFamilyConfig(config);
+        var nativeConfig = config.ToNative();
         var result = NativeMethods.tidesdb_create_column_family(_handle, name, ref nativeConfig);
         TidesDBException.ThrowIfError(result, "failed to create column family");
     }
 
     /// <summary>
-    /// Drops a column family and all associated data.
+    /// Drops a column family and all associated data. This cannot be undone, and any handle held
+    /// for the column family is invalid afterwards.
     /// </summary>
     /// <param name="name">The column family name.</param>
     public void DropColumnFamily(string name)
@@ -163,19 +89,8 @@ public sealed class TidesDb : IDisposable
     }
 
     /// <summary>
-    /// Deletes a column family by pointer. Faster than DropColumnFamily when you already
-    /// hold a ColumnFamily handle, as it skips the name lookup.
-    /// </summary>
-    /// <param name="cf">The column family to delete.</param>
-    public void DeleteColumnFamily(ColumnFamily cf)
-    {
-        ThrowIfDisposed();
-        var result = NativeMethods.tidesdb_delete_column_family(_handle, cf.Handle);
-        TidesDBException.ThrowIfError(result, "failed to delete column family");
-    }
-
-    /// <summary>
-    /// Clones a column family, creating a complete copy with a new name.
+    /// Clones a column family to a new name. The whole memtable is flushed first, so the clone is
+    /// a point-in-time copy of everything written before the call. A commit hook is not copied.
     /// </summary>
     /// <param name="sourceName">The source column family name.</param>
     /// <param name="destName">The destination column family name.</param>
@@ -187,7 +102,7 @@ public sealed class TidesDb : IDisposable
     }
 
     /// <summary>
-    /// Renames a column family atomically.
+    /// Renames a column family atomically. Existing handles stay valid and keep referring to it.
     /// </summary>
     /// <param name="oldName">The current column family name.</param>
     /// <param name="newName">The new column family name.</param>
@@ -199,28 +114,6 @@ public sealed class TidesDb : IDisposable
     }
 
     /// <summary>
-    /// Creates an on-disk backup of the database without blocking reads/writes.
-    /// </summary>
-    /// <param name="dir">The backup directory path. Must be non-existent or empty.</param>
-    public void Backup(string dir)
-    {
-        ThrowIfDisposed();
-        var result = NativeMethods.tidesdb_backup(_handle, dir);
-        TidesDBException.ThrowIfError(result, "failed to backup database");
-    }
-
-    /// <summary>
-    /// Creates a lightweight, near-instant snapshot of the database using hard links.
-    /// </summary>
-    /// <param name="checkpointDir">The checkpoint directory path. Must be non-existent or empty.</param>
-    public void Checkpoint(string checkpointDir)
-    {
-        ThrowIfDisposed();
-        var result = NativeMethods.tidesdb_checkpoint(_handle, checkpointDir);
-        TidesDBException.ThrowIfError(result, "failed to checkpoint database");
-    }
-
-    /// <summary>
     /// Gets a column family by name.
     /// </summary>
     /// <param name="name">The column family name.</param>
@@ -229,7 +122,7 @@ public sealed class TidesDb : IDisposable
     {
         ThrowIfDisposed();
         var cfHandle = NativeMethods.tidesdb_get_column_family(_handle, name);
-        return cfHandle == nint.Zero ? null : new ColumnFamily(cfHandle);
+        return cfHandle == nint.Zero ? null : new ColumnFamily(this, cfHandle, name);
     }
 
     /// <summary>
@@ -242,7 +135,7 @@ public sealed class TidesDb : IDisposable
         var result = NativeMethods.tidesdb_list_column_families(_handle, out var namesPtr, out var count);
         TidesDBException.ThrowIfError(result, "failed to list column families");
 
-        if (count == 0)
+        if (count == 0 || namesPtr == nint.Zero)
         {
             return [];
         }
@@ -251,7 +144,7 @@ public sealed class TidesDb : IDisposable
         for (int i = 0; i < count; i++)
         {
             var namePtr = Marshal.ReadIntPtr(namesPtr, i * nint.Size);
-            names[i] = Marshal.PtrToStringAnsi(namePtr) ?? "";
+            names[i] = Marshal.PtrToStringUTF8(namePtr) ?? "";
             NativeMethods.tidesdb_free(namePtr);
         }
         NativeMethods.tidesdb_free(namesPtr);
@@ -260,7 +153,7 @@ public sealed class TidesDb : IDisposable
     }
 
     /// <summary>
-    /// Begins a new transaction with default isolation level.
+    /// Begins a new transaction at the default isolation level (<see cref="IsolationLevel.ReadCommitted"/>).
     /// </summary>
     /// <returns>A new transaction.</returns>
     public Transaction BeginTransaction()
@@ -285,157 +178,184 @@ public sealed class TidesDb : IDisposable
     }
 
     /// <summary>
-    /// Registers a custom comparator implemented as a managed callback under the given name.
-    /// Register comparators before creating any column family that references the name; a column
-    /// family's comparator cannot be changed after creation. The callback runs on the comparison
-    /// hot path (see <see cref="ComparatorFunction"/> for the threading and performance contract);
-    /// for native-speed ordering of standard key shapes prefer
-    /// <see cref="RegisterBuiltInComparator"/>. The delegate is kept alive for the lifetime of this
-    /// database instance.
+    /// Begins a new transaction at the column family's configured
+    /// <see cref="ColumnFamilyConfig.DefaultIsolationLevel"/>.
     /// </summary>
-    /// <param name="name">The comparator name (must be unique, under 64 bytes).</param>
-    /// <param name="comparator">The comparison callback.</param>
-    /// <param name="ctxStr">Optional context string passed through to the native registry.</param>
-    public void RegisterComparator(string name, ComparatorFunction comparator, string? ctxStr = null)
+    /// <param name="cf">The column family whose default isolation level to use.</param>
+    /// <returns>A new transaction.</returns>
+    public Transaction BeginTransaction(ColumnFamily cf)
     {
         ThrowIfDisposed();
-        ArgumentNullException.ThrowIfNull(comparator);
+        ArgumentNullException.ThrowIfNull(cf);
+        var result = NativeMethods.tidesdb_txn_begin_cf(_handle, cf.Handle, out var txnHandle);
+        TidesDBException.ThrowIfError(result, "failed to begin transaction for column family");
+        return new Transaction(txnHandle);
+    }
 
-        var gcHandle = GCHandle.Alloc(comparator);
-        var result = NativeMethods.tidesdb_register_comparator(
-            _handle, name, ComparatorBridge.BridgePtr, ctxStr, GCHandle.ToIntPtr(gcHandle));
+    /// <summary>
+    /// Names the database as it stands now so it can be read again later with
+    /// <see cref="BeginTransactionAtSnapshot"/>. Dispose the snapshot as soon as the point in time
+    /// is no longer wanted.
+    /// </summary>
+    /// <returns>A new snapshot.</returns>
+    public Snapshot CreateSnapshot()
+    {
+        ThrowIfDisposed();
+        var result = NativeMethods.tidesdb_snapshot_create(_handle, out var snapshotHandle);
+        TidesDBException.ThrowIfError(result, "failed to create snapshot");
+        return new Snapshot(snapshotHandle);
+    }
 
-        if (result != 0)
+    /// <summary>
+    /// Begins a transaction whose reads resolve as of a snapshot. The transaction runs at
+    /// <see cref="IsolationLevel.RepeatableRead"/> pinned to the snapshot's sequence and is not
+    /// read-only; its commit validates its reads against that older point in time. The snapshot
+    /// must outlive the transaction.
+    /// </summary>
+    /// <param name="snapshot">The snapshot to read at.</param>
+    /// <returns>A new transaction.</returns>
+    public Transaction BeginTransactionAtSnapshot(Snapshot snapshot)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(snapshot);
+        var result = NativeMethods.tidesdb_txn_begin_at_snapshot(_handle, snapshot.Handle, out var txnHandle);
+        TidesDBException.ThrowIfError(result, "failed to begin transaction at snapshot");
+        return new Transaction(txnHandle);
+    }
+
+    /// <summary>
+    /// Begins a transaction reading as of an explicit sequence, such as one read back from
+    /// <see cref="Transaction.ReadSnapshot"/>. Fails with <see cref="ErrorCode.TooOld"/> once a
+    /// collection has run below the sequence; a sequence stays readable only while an open
+    /// transaction or a <see cref="Snapshot"/> holds it.
+    /// </summary>
+    /// <param name="seq">The sequence to read at.</param>
+    /// <returns>A new transaction.</returns>
+    public Transaction BeginTransactionAtSeq(ulong seq)
+    {
+        ThrowIfDisposed();
+        var result = NativeMethods.tidesdb_txn_begin_at_seq(_handle, seq, out var txnHandle);
+        TidesDBException.ThrowIfError(result, "failed to begin transaction at sequence");
+        return new Transaction(txnHandle);
+    }
+
+    /// <summary>
+    /// The oldest sequence <see cref="BeginTransactionAtSeq"/> still accepts. It only rises while
+    /// the database is open, and is not persisted across a reopen.
+    /// </summary>
+    public ulong OldestReadableSeq
+    {
+        get
         {
-            gcHandle.Free();
-            TidesDBException.ThrowIfError(result, "failed to register comparator");
+            ThrowIfDisposed();
+            return NativeMethods.tidesdb_oldest_readable_seq(_handle);
+        }
+    }
+
+    /// <summary>
+    /// Lists the transactions that were durably prepared before the last shutdown and never
+    /// committed or rolled back, each in the <see cref="TxnState.Prepared"/> state, so a
+    /// coordinator can finish deciding them. The set is fixed when the database opens, so calling
+    /// this again before reopening lists the same transactions; resolve each entry once.
+    /// </summary>
+    /// <returns>The in-doubt transactions.</returns>
+    public unsafe PreparedTransaction[] RecoverPrepared()
+    {
+        ThrowIfDisposed();
+        var result = NativeMethods.tidesdb_recover_prepared(_handle, null, 0, out var count);
+        TidesDBException.ThrowIfError(result, "failed to count prepared transactions");
+        if (count <= 0)
+        {
+            return [];
         }
 
-        _comparatorHandles.Add(gcHandle);
+        var entries = new NativePreparedTxn[count];
+        fixed (NativePreparedTxn* p = entries)
+        {
+            result = NativeMethods.tidesdb_recover_prepared(_handle, p, count, out count);
+        }
+        TidesDBException.ThrowIfError(result, "failed to recover prepared transactions");
+
+        var prepared = new PreparedTransaction[count];
+        for (int i = 0; i < count; i++)
+        {
+            prepared[i] = new PreparedTransaction(
+                NativeBuffer.Copy(entries[i].Xid, entries[i].XidSize),
+                new Transaction(entries[i].Txn));
+        }
+        return prepared;
     }
 
     /// <summary>
-    /// Registers one of the built-in native comparators under a custom name. Unlike a managed
-    /// <see cref="RegisterComparator(string, ComparatorFunction, string?)"/> callback, this incurs
-    /// no managed transition on the comparison hot path. Each built-in is already registered under
-    /// its conventional name (for example <see cref="BuiltInComparator.Memcmp"/> as "memcmp"); use
-    /// this only when you want an additional alias.
+    /// Rotates and flushes the shared memtable to SSTables, waiting a bounded time for the
+    /// immutable queue to drain. Fails with <see cref="ErrorCode.Locked"/> if the queue had not
+    /// drained in time; the flush itself carries on.
     /// </summary>
-    /// <param name="name">The comparator name (must be unique, under 64 bytes).</param>
-    /// <param name="comparator">The built-in comparator to register.</param>
-    /// <param name="ctxStr">Optional context string passed through to the native registry.</param>
-    public void RegisterBuiltInComparator(string name, BuiltInComparator comparator, string? ctxStr = null)
+    public void FlushMemtable()
     {
         ThrowIfDisposed();
-        var fnPtr = ComparatorBridge.GetBuiltInPointer(comparator);
-        var result = NativeMethods.tidesdb_register_comparator(_handle, name, fnPtr, ctxStr, nint.Zero);
-        TidesDBException.ThrowIfError(result, "failed to register built-in comparator");
+        var result = NativeMethods.tidesdb_flush_memtable(_handle);
+        TidesDBException.ThrowIfError(result, "failed to flush memtable");
     }
 
     /// <summary>
-    /// Retrieves a previously registered comparator by name.
-    /// Returns true if the comparator is registered, false otherwise.
+    /// Checks whether an immutable memtable is queued or flushing.
     /// </summary>
-    /// <param name="name">The comparator name.</param>
-    /// <returns>True if the comparator is registered.</returns>
-    public bool GetComparator(string name)
+    /// <returns>True if a flush is in progress.</returns>
+    public bool IsFlushing()
     {
         ThrowIfDisposed();
-        var result = NativeMethods.tidesdb_get_comparator(_handle, name, out _, out _);
-        return result == 0;
+        return NativeMethods.tidesdb_is_flushing(_handle) == 1;
     }
 
     /// <summary>
-    /// Promotes a read-only replica to primary mode, enabling writes.
-    /// Performs a final MANIFEST sync and WAL replay before switching.
+    /// Forces an fsync of the shared write-ahead log, for explicit durability control under
+    /// <see cref="SyncMode.None"/> or <see cref="SyncMode.Interval"/>.
     /// </summary>
-    public void PromoteToPrimary()
+    public void SyncWal()
     {
         ThrowIfDisposed();
-        var result = NativeMethods.tidesdb_promote_to_primary(_handle);
-        TidesDBException.ThrowIfError(result, "failed to promote to primary");
+        var result = NativeMethods.tidesdb_sync_wal(_handle);
+        TidesDBException.ThrowIfError(result, "failed to sync WAL");
     }
 
     /// <summary>
-    /// Forces a synchronous flush and aggressive compaction for all column families,
-    /// then drains both the global flush and compaction queues. Blocks until complete.
+    /// Writes a directly openable copy of the committed database state into a directory. The
+    /// backup briefly holds commits while it captures a consistent cut; a commit or prepare held
+    /// past the wait bound fails with <see cref="ErrorCode.Locked"/> and has aborted its
+    /// transaction.
     /// </summary>
-    public void Purge()
+    /// <param name="dir">The backup directory path. Must be absent or empty.</param>
+    public void Backup(string dir)
     {
         ThrowIfDisposed();
-        var result = NativeMethods.tidesdb_purge(_handle);
-        TidesDBException.ThrowIfError(result, "failed to purge database");
+        var result = NativeMethods.tidesdb_backup(_handle, dir);
+        TidesDBException.ThrowIfError(result, "failed to backup database");
     }
 
     /// <summary>
-    /// Cancels background compaction db-wide, in-flight merges bail safely and queued compaction is
-    /// skipped. Flushes are unaffected, so durability is preserved. Blocks (bounded) until compaction
-    /// is idle. The effect is sticky for the session and reset on the next open - intended to be
-    /// called right before <see cref="Dispose"/> for a fast shutdown.
+    /// Establishes a durability barrier in the live database: flushes the memtable to L1, then
+    /// forces the value log, the write-ahead log and the manifest to disk regardless of the sync
+    /// mode. It writes no copy anywhere; use <see cref="Backup"/> for that.
     /// </summary>
-    public void CancelBackgroundWork()
+    public void Checkpoint()
     {
         ThrowIfDisposed();
-        var result = NativeMethods.tidesdb_cancel_background_work(_handle);
-        TidesDBException.ThrowIfError(result, "failed to cancel background work");
+        var result = NativeMethods.tidesdb_checkpoint(_handle);
+        TidesDBException.ThrowIfError(result, "failed to checkpoint database");
     }
 
     /// <summary>
-    /// Gets aggregate statistics across the entire database instance.
+    /// Gets database level statistics.
     /// </summary>
-    /// <returns>Database-level statistics.</returns>
+    /// <returns>Database level statistics.</returns>
     public DbStats GetDbStats()
     {
         ThrowIfDisposed();
         var nativeStats = new NativeDbStats();
         var result = NativeMethods.tidesdb_get_db_stats(_handle, ref nativeStats);
         TidesDBException.ThrowIfError(result, "failed to get database stats");
-
-        return new DbStats
-        {
-            NumColumnFamilies = nativeStats.NumColumnFamilies,
-            TotalMemory = nativeStats.TotalMemory,
-            AvailableMemory = nativeStats.AvailableMemory,
-            ResolvedMemoryLimit = (ulong)nativeStats.ResolvedMemoryLimit,
-            MemoryPressureLevel = nativeStats.MemoryPressureLevel,
-            FlushPendingCount = nativeStats.FlushPendingCount,
-            TotalMemtableBytes = nativeStats.TotalMemtableBytes,
-            TotalImmutableCount = nativeStats.TotalImmutableCount,
-            TotalSstableCount = nativeStats.TotalSstableCount,
-            TotalDataSizeBytes = nativeStats.TotalDataSizeBytes,
-            NumOpenSstables = nativeStats.NumOpenSstables,
-            GlobalSeq = nativeStats.GlobalSeq,
-            TxnMemoryBytes = nativeStats.TxnMemoryBytes,
-            CompactionQueueSize = (ulong)nativeStats.CompactionQueueSize,
-            FlushQueueSize = (ulong)nativeStats.FlushQueueSize,
-            UnifiedMemtableEnabled = nativeStats.UnifiedMemtableEnabled != 0,
-            UnifiedMemtableBytes = nativeStats.UnifiedMemtableBytes,
-            UnifiedImmutableCount = nativeStats.UnifiedImmutableCount,
-            UnifiedIsFlushing = nativeStats.UnifiedIsFlushing != 0,
-            UnifiedNextCfIndex = nativeStats.UnifiedNextCfIndex,
-            UnifiedWalGeneration = nativeStats.UnifiedWalGeneration,
-            ObjectStoreEnabled = nativeStats.ObjectStoreEnabled != 0,
-            ObjectStoreConnector = nativeStats.ObjectStoreConnector != nint.Zero
-                ? Marshal.PtrToStringAnsi(nativeStats.ObjectStoreConnector) : null,
-            LocalCacheBytesUsed = (ulong)nativeStats.LocalCacheBytesUsed,
-            LocalCacheBytesMax = (ulong)nativeStats.LocalCacheBytesMax,
-            LocalCacheNumFiles = nativeStats.LocalCacheNumFiles,
-            LastUploadedGeneration = nativeStats.LastUploadedGeneration,
-            UploadQueueDepth = (ulong)nativeStats.UploadQueueDepth,
-            TotalUploads = nativeStats.TotalUploads,
-            TotalUploadFailures = nativeStats.TotalUploadFailures,
-            ReplicaMode = nativeStats.ReplicaMode != 0,
-            PrimaryEpoch = nativeStats.PrimaryEpoch,
-            SeenEpoch = nativeStats.SeenEpoch,
-            UwalBytesWritten = nativeStats.UwalBytesWritten,
-            WalBytesWritten = nativeStats.WalBytesWritten,
-            FlushBytesWritten = nativeStats.FlushBytesWritten,
-            CompactionBytesWritten = nativeStats.CompactionBytesWritten,
-            CompactionBytesRead = nativeStats.CompactionBytesRead,
-            UserBytesWritten = nativeStats.UserBytesWritten,
-            FlushCount = nativeStats.FlushCount,
-            CompactionCount = nativeStats.CompactionCount
-        };
+        return DbStats.FromNative(nativeStats);
     }
 
     /// <summary>
@@ -452,120 +372,96 @@ public sealed class TidesDb : IDisposable
         return new CacheStats
         {
             Enabled = nativeStats.Enabled != 0,
-            TotalEntries = (ulong)nativeStats.TotalEntries,
-            TotalBytes = (ulong)nativeStats.TotalBytes,
+            TotalEntries = nativeStats.TotalEntries,
+            TotalBytes = nativeStats.TotalBytes,
             Hits = nativeStats.Hits,
             Misses = nativeStats.Misses,
             HitRate = nativeStats.HitRate,
-            NumPartitions = (ulong)nativeStats.NumPartitions
+            NumPartitions = nativeStats.NumPartitions
         };
     }
 
-    private static nint CreateS3Connector(ObjectStoreConfig osCfg)
+    /// <summary>
+    /// Gets where writers have been made to wait since the database opened.
+    /// </summary>
+    /// <returns>Stall statistics, one entry per <see cref="StallReason"/>.</returns>
+    public StallStats GetStallStats()
     {
-        var endpoint = osCfg.S3Endpoint ?? throw new ArgumentException("S3Endpoint is required for S3 connector");
-        var bucket = osCfg.S3Bucket ?? throw new ArgumentException("S3Bucket is required for S3 connector");
-        var accessKey = osCfg.S3AccessKey ?? throw new ArgumentException("S3AccessKey is required for S3 connector");
-        var secretKey = osCfg.S3SecretKey ?? throw new ArgumentException("S3SecretKey is required for S3 connector");
+        ThrowIfDisposed();
+        var nativeStats = new NativeStallStats();
+        var result = NativeMethods.tidesdb_get_stall_stats(_handle, ref nativeStats);
+        TidesDBException.ThrowIfError(result, "failed to get stall stats");
+        return new StallStats(nativeStats);
+    }
 
-        if (!osCfg.RequiresS3ConfigFactory)
+    /// <summary>
+    /// Gets what each class of file asked of the device since the database opened.
+    /// </summary>
+    /// <returns>I/O statistics, one entry per <see cref="IoClass"/>.</returns>
+    public IoStats GetIoStats()
+    {
+        ThrowIfDisposed();
+        var nativeStats = new NativeIoStats();
+        var result = NativeMethods.tidesdb_get_io_stats(_handle, ref nativeStats);
+        TidesDBException.ThrowIfError(result, "failed to get io stats");
+        return new IoStats(nativeStats);
+    }
+
+    /// <summary>
+    /// Gets what each encoding chain achieved on the key logs, one entry per chain the live
+    /// SSTables were written with.
+    /// </summary>
+    /// <returns>The per chain statistics.</returns>
+    public EncodingStats[] GetKlogEncodingStats() => GetEncodingStats(klog: true);
+
+    /// <summary>
+    /// Gets what each encoding chain achieved on the separated values in the value log.
+    /// </summary>
+    /// <returns>The per chain statistics.</returns>
+    public EncodingStats[] GetVlogEncodingStats() => GetEncodingStats(klog: false);
+
+    private unsafe EncodingStats[] GetEncodingStats(bool klog)
+    {
+        ThrowIfDisposed();
+        var entries = new NativeEncodingStats[NativeConstants.MaxEncodingChains];
+        int result;
+        nuint count;
+        fixed (NativeEncodingStats* p = entries)
         {
-            return NativeMethods.tidesdb_objstore_s3_create(
-                endpoint, bucket, osCfg.S3KeyPrefix, accessKey, secretKey,
-                osCfg.S3Region, osCfg.S3UseSsl ? 1 : 0, osCfg.S3UsePathStyle ? 1 : 0);
+            result = klog
+                ? NativeMethods.tidesdb_get_klog_encoding_stats(_handle, p, (nuint)entries.Length, out count)
+                : NativeMethods.tidesdb_get_vlog_encoding_stats(_handle, p, (nuint)entries.Length, out count);
         }
+        TidesDBException.ThrowIfError(result, "failed to get encoding stats");
 
-        // Advanced TLS / multipart options require the full-config factory. Native copies the
-        // fields, so the marshalled strings need only outlive the call.
-        var endpointPtr = Marshal.StringToHGlobalAnsi(endpoint);
-        var bucketPtr = Marshal.StringToHGlobalAnsi(bucket);
-        var prefixPtr = osCfg.S3KeyPrefix != null ? Marshal.StringToHGlobalAnsi(osCfg.S3KeyPrefix) : nint.Zero;
-        var accessKeyPtr = Marshal.StringToHGlobalAnsi(accessKey);
-        var secretKeyPtr = Marshal.StringToHGlobalAnsi(secretKey);
-        var regionPtr = osCfg.S3Region != null ? Marshal.StringToHGlobalAnsi(osCfg.S3Region) : nint.Zero;
-        var caPathPtr = osCfg.S3TlsCaPath != null ? Marshal.StringToHGlobalAnsi(osCfg.S3TlsCaPath) : nint.Zero;
-
-        try
+        var n = (int)Math.Min(count, (nuint)entries.Length);
+        var stats = new EncodingStats[n];
+        for (int i = 0; i < n; i++)
         {
-            var nativeS3 = new NativeObjStoreS3Config
-            {
-                Endpoint = endpointPtr,
-                Bucket = bucketPtr,
-                Prefix = prefixPtr,
-                AccessKey = accessKeyPtr,
-                SecretKey = secretKeyPtr,
-                Region = regionPtr,
-                UseSsl = osCfg.S3UseSsl ? 1 : 0,
-                UsePathStyle = osCfg.S3UsePathStyle ? 1 : 0,
-                TlsCaPath = caPathPtr,
-                TlsInsecureSkipVerify = osCfg.S3TlsInsecureSkipVerify ? 1 : 0,
-                MultipartThreshold = (nuint)osCfg.S3MultipartThreshold,
-                MultipartPartSize = (nuint)osCfg.S3MultipartPartSize
-            };
-            return NativeMethods.tidesdb_objstore_s3_create_config(ref nativeS3);
+            stats[i] = EncodingStats.FromNative(entries[i]);
         }
-        finally
+        return stats;
+    }
+
+    internal nint HandleForUse
+    {
+        get
         {
-            Marshal.FreeHGlobal(endpointPtr);
-            Marshal.FreeHGlobal(bucketPtr);
-            if (prefixPtr != nint.Zero) Marshal.FreeHGlobal(prefixPtr);
-            Marshal.FreeHGlobal(accessKeyPtr);
-            Marshal.FreeHGlobal(secretKeyPtr);
-            if (regionPtr != nint.Zero) Marshal.FreeHGlobal(regionPtr);
-            if (caPathPtr != nint.Zero) Marshal.FreeHGlobal(caPathPtr);
+            ThrowIfDisposed();
+            return _handle;
         }
     }
 
-    internal static unsafe NativeColumnFamilyConfig CreateNativeColumnFamilyConfigPublic(ColumnFamilyConfig config)
-        => CreateNativeColumnFamilyConfig(config);
+    internal void ThrowIfClosed() => ThrowIfDisposed();
 
-    private static unsafe NativeColumnFamilyConfig CreateNativeColumnFamilyConfig(ColumnFamilyConfig config)
+    // commit hook callbacks stay alive until the database closes, since a commit on another
+    // thread may still be running one after it is replaced or cleared
+    internal void KeepAlive(GCHandle handle)
     {
-        var nativeConfig = new NativeColumnFamilyConfig
+        lock (_hookLock)
         {
-            WriteBufferSize = (nuint)config.WriteBufferSize,
-            LevelSizeRatio = (nuint)config.LevelSizeRatio,
-            MinLevels = config.MinLevels,
-            DividingLevelOffset = config.DividingLevelOffset,
-            KlogValueThreshold = (nuint)config.KlogValueThreshold,
-            CompressionAlgo = (int)config.CompressionAlgorithm,
-            EnableBloomFilter = config.EnableBloomFilter ? 1 : 0,
-            BloomFpr = config.BloomFpr,
-            EnableBlockIndexes = config.EnableBlockIndexes ? 1 : 0,
-            IndexSampleRatio = config.IndexSampleRatio,
-            BlockIndexPrefixLen = config.BlockIndexPrefixLen,
-            SyncMode = (int)config.SyncMode,
-            SyncIntervalUs = config.SyncIntervalUs,
-            SkipListMaxLevel = config.SkipListMaxLevel,
-            SkipListProbability = config.SkipListProbability,
-            DefaultIsolationLevel = (int)config.DefaultIsolationLevel,
-            MinDiskSpace = config.MinDiskSpace,
-            L1FileCountTrigger = config.L1FileCountTrigger,
-            L0QueueStallThreshold = config.L0QueueStallThreshold,
-            TombstoneDensityTrigger = config.TombstoneDensityTrigger,
-            TombstoneDensityMinEntries = config.TombstoneDensityMinEntries,
-            UseBtree = config.UseBtree ? 1 : 0,
-            CommitHookFn = nint.Zero,
-            CommitHookCtx = nint.Zero,
-            ObjectTargetFileSize = 0,
-            ObjectLazyCompaction = config.ObjectLazyCompaction ? 1 : 0,
-            ObjectPrefetchCompaction = config.ObjectPrefetchCompaction ? 1 : 0,
-            ComparatorFnCached = nint.Zero,
-            ComparatorCtxCached = nint.Zero
-        };
-
-        if (!string.IsNullOrEmpty(config.ComparatorName))
-        {
-            var nameBytes = Encoding.UTF8.GetBytes(config.ComparatorName);
-            var copyLen = Math.Min(nameBytes.Length, 63);
-            for (int i = 0; i < copyLen; i++)
-            {
-                nativeConfig.ComparatorName[i] = nameBytes[i];
-            }
-            nativeConfig.ComparatorName[copyLen] = 0;
+            _hookHandles.Add(handle);
         }
-
-        return nativeConfig;
     }
 
     private void ThrowIfDisposed()
@@ -573,6 +469,11 @@ public sealed class TidesDb : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
     }
 
+    /// <summary>
+    /// Flushes, stops the background workers and closes the database. Every transaction, iterator
+    /// and snapshot derived from it must already be disposed. Closing reports no I/O error; call
+    /// <see cref="SyncWal"/> or <see cref="Checkpoint"/> first when the data must be on the device.
+    /// </summary>
     public void Dispose()
     {
         if (_disposed) return;
@@ -584,28 +485,13 @@ public sealed class TidesDb : IDisposable
             _handle = nint.Zero;
         }
 
-        if (_dbPathPtr != nint.Zero)
+        lock (_hookLock)
         {
-            Marshal.FreeHGlobal(_dbPathPtr);
-            _dbPathPtr = nint.Zero;
+            foreach (var handle in _hookHandles)
+            {
+                if (handle.IsAllocated) handle.Free();
+            }
+            _hookHandles.Clear();
         }
-
-        if (_localCachePathPtr != nint.Zero)
-        {
-            Marshal.FreeHGlobal(_localCachePathPtr);
-            _localCachePathPtr = nint.Zero;
-        }
-
-        if (_objStoreConfigPtr != nint.Zero)
-        {
-            Marshal.FreeHGlobal(_objStoreConfigPtr);
-            _objStoreConfigPtr = nint.Zero;
-        }
-
-        foreach (var handle in _comparatorHandles)
-        {
-            if (handle.IsAllocated) handle.Free();
-        }
-        _comparatorHandles.Clear();
     }
 }

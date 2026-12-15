@@ -20,11 +20,14 @@ using TidesDB.Native;
 namespace TidesDB;
 
 /// <summary>
-/// Represents a TidesDB column family (isolated key-value store).
+/// Represents a TidesDB column family, an isolated key space with its own configuration. Column
+/// families share the database's memtable, write-ahead log, value log and block cache. The handle
+/// is valid until the column family is dropped or the database is disposed.
 /// </summary>
 public sealed class ColumnFamily
 {
     internal readonly nint Handle;
+    private readonly TidesDb _db;
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int NativeCommitHookFn(nint ops, int numOps, ulong commitSeq, nint ctx);
@@ -32,33 +35,44 @@ public sealed class ColumnFamily
     private static readonly NativeCommitHookFn s_hookBridge = CommitHookBridge;
     private static readonly nint s_hookBridgePtr = Marshal.GetFunctionPointerForDelegate(s_hookBridge);
 
-    private GCHandle _hookGcHandle;
-
-    internal ColumnFamily(nint handle)
+    internal ColumnFamily(TidesDb db, nint handle, string name)
     {
+        _db = db;
         Handle = handle;
+        Name = name;
     }
 
     /// <summary>
-    /// Sets a commit hook callback that fires synchronously after every transaction
-    /// commit on this column family. The hook receives the full batch of committed
-    /// operations atomically. Pass null or call ClearCommitHook to disable.
+    /// The name this handle was looked up by. A later rename does not change it.
+    /// </summary>
+    public string Name { get; }
+
+    /// <summary>
+    /// Sets a commit hook callback that fires synchronously after every transaction commit (and
+    /// every <see cref="Transaction.CommitPrepared"/>) that touches this column family. The hook
+    /// receives the column family's whole batch once the commit is logged, applied and visible; it
+    /// is not a durability signal under <see cref="SyncMode.None"/> or <see cref="SyncMode.Interval"/>.
+    /// The hook belongs to the column family rather than this handle, and replaces any previous
+    /// hook. Replaced callbacks are kept alive until the database is disposed, since a commit on
+    /// another thread may still be running one.
     /// </summary>
     /// <param name="handler">The commit hook callback.</param>
     public void SetCommitHook(CommitHookHandler handler)
     {
-        ClearCommitHook();
+        ArgumentNullException.ThrowIfNull(handler);
+        var dbHandle = _db.HandleForUse;
 
-        _hookGcHandle = GCHandle.Alloc(handler);
+        var gcHandle = GCHandle.Alloc(handler);
         var result = NativeMethods.tidesdb_cf_set_commit_hook(
-            Handle, s_hookBridgePtr, GCHandle.ToIntPtr(_hookGcHandle));
+            dbHandle, Handle, s_hookBridgePtr, GCHandle.ToIntPtr(gcHandle));
 
         if (result != 0)
         {
-            _hookGcHandle.Free();
-            _hookGcHandle = default;
+            gcHandle.Free();
             TidesDBException.ThrowIfError(result, "failed to set commit hook");
         }
+
+        _db.KeepAlive(gcHandle);
     }
 
     /// <summary>
@@ -66,14 +80,8 @@ public sealed class ColumnFamily
     /// </summary>
     public void ClearCommitHook()
     {
-        var result = NativeMethods.tidesdb_cf_set_commit_hook(Handle, nint.Zero, nint.Zero);
+        var result = NativeMethods.tidesdb_cf_set_commit_hook(_db.HandleForUse, Handle, nint.Zero, nint.Zero);
         TidesDBException.ThrowIfError(result, "failed to clear commit hook");
-
-        if (_hookGcHandle.IsAllocated)
-        {
-            _hookGcHandle.Free();
-            _hookGcHandle = default;
-        }
     }
 
     private static int CommitHookBridge(nint ops, int numOps, ulong commitSeq, nint ctx)
@@ -83,28 +91,23 @@ public sealed class ColumnFamily
             var handle = GCHandle.FromIntPtr(ctx);
             var callback = (CommitHookHandler)handle.Target!;
 
-            var managedOps = new CommitOp[numOps];
+            var count = ops == nint.Zero ? 0 : Math.Max(numOps, 0);
+            var managedOps = new CommitOp[count];
             var structSize = Marshal.SizeOf<NativeCommitOp>();
-            for (int i = 0; i < numOps; i++)
+            for (int i = 0; i < count; i++)
             {
                 var nativeOp = Marshal.PtrToStructure<NativeCommitOp>(ops + i * structSize);
+                var isDelete = nativeOp.IsDelete != 0;
+                var bytes = NativeBuffer.Copy(nativeOp.Value, nativeOp.ValueSize);
 
-                byte[] key = new byte[(int)nativeOp.KeySize];
-                Marshal.Copy(nativeOp.Key, key, 0, key.Length);
-
-                byte[]? value = null;
-                if (nativeOp.IsDelete == 0 && nativeOp.Value != nint.Zero)
-                {
-                    value = new byte[(int)nativeOp.ValueSize];
-                    Marshal.Copy(nativeOp.Value, value, 0, value.Length);
-                }
-
+                // a range or prefix delete carries its exclusive upper bound in the value
                 managedOps[i] = new CommitOp
                 {
-                    Key = key,
-                    Value = value,
+                    Key = NativeBuffer.Copy(nativeOp.Key, nativeOp.KeySize),
+                    Value = isDelete ? null : bytes,
+                    RangeEnd = isDelete && bytes.Length > 0 ? bytes : null,
                     Ttl = nativeOp.Ttl,
-                    IsDelete = nativeOp.IsDelete != 0
+                    IsDelete = isDelete
                 };
             }
 
@@ -118,43 +121,39 @@ public sealed class ColumnFamily
     }
 
     /// <summary>
-    /// Checks if a flush operation is in progress for this column family.
-    /// </summary>
-    /// <returns>True if flushing is in progress.</returns>
-    public bool IsFlushing()
-    {
-        return NativeMethods.tidesdb_is_flushing(Handle) == 1;
-    }
-
-    /// <summary>
-    /// Checks if a compaction operation is in progress for this column family.
+    /// Checks if a compaction is in progress for this column family. This is also true while a
+    /// runtime configuration update or a rename holds the family.
     /// </summary>
     /// <returns>True if compaction is in progress.</returns>
     public bool IsCompacting()
     {
+        _db.ThrowIfClosed();
         return NativeMethods.tidesdb_is_compacting(Handle) == 1;
     }
 
     /// <summary>
-    /// Manually triggers compaction for this column family.
+    /// Synchronously runs one forced compaction pass on this column family, merging even when no
+    /// trigger is due. Throws with <see cref="ErrorCode.Locked"/> at once, without waiting, if a
+    /// compaction already holds the family; retry later.
     /// </summary>
     public void Compact()
     {
-        var result = NativeMethods.tidesdb_compact(Handle);
+        var result = NativeMethods.tidesdb_compact(_db.HandleForUse, Handle);
         TidesDBException.ThrowIfError(result, "failed to compact column family");
     }
 
     /// <summary>
-    /// Synchronously compacts every SSTable whose key range overlaps [startKey, endKey).
-    /// Blocks the calling thread until the merge commits or fails - does not enqueue onto
-    /// the compaction thread pool. Pass <c>null</c> for either endpoint to indicate it is
-    /// unbounded on that side; both null is rejected with <c>InvalidArgs</c> (use
-    /// <see cref="Compact"/> for full-CF compaction).
+    /// Synchronously compacts every SSTable whose key range overlaps [startKey, endKey), merging
+    /// toward the largest level affected. Pass an empty span for either endpoint to leave it
+    /// unbounded; both empty is rejected with <see cref="ErrorCode.InvalidArgs"/> (use
+    /// <see cref="Compact"/>). Throws with <see cref="ErrorCode.Locked"/> if a compaction already
+    /// holds the family or the layout moved while planning; retry later.
     /// </summary>
-    /// <param name="startKey">Inclusive lower bound, or null for unbounded.</param>
-    /// <param name="endKey">Exclusive upper bound, or null for unbounded.</param>
+    /// <param name="startKey">Inclusive lower bound, or empty for unbounded.</param>
+    /// <param name="endKey">Exclusive upper bound, or empty for unbounded.</param>
     public void CompactRange(ReadOnlySpan<byte> startKey, ReadOnlySpan<byte> endKey)
     {
+        var dbHandle = _db.HandleForUse;
         int result;
         unsafe
         {
@@ -162,7 +161,7 @@ public sealed class ColumnFamily
             fixed (byte* endPtr = endKey)
             {
                 result = NativeMethods.tidesdb_compact_range(
-                    Handle,
+                    dbHandle, Handle,
                     startKey.IsEmpty ? null : startPtr, (nuint)startKey.Length,
                     endKey.IsEmpty ? null : endPtr, (nuint)endKey.Length);
             }
@@ -171,178 +170,80 @@ public sealed class ColumnFamily
     }
 
     /// <summary>
-    /// Manually triggers memtable flush for this column family.
-    /// </summary>
-    public void FlushMemtable()
-    {
-        var result = NativeMethods.tidesdb_flush_memtable(Handle);
-        TidesDBException.ThrowIfError(result, "failed to flush memtable");
-    }
-
-    /// <summary>
-    /// Forces a synchronous flush and aggressive compaction for this column family.
-    /// Unlike FlushMemtable and Compact (which are non-blocking), Purge blocks until
-    /// all flush and compaction I/O is complete.
-    /// </summary>
-    public void Purge()
-    {
-        var result = NativeMethods.tidesdb_purge_cf(Handle);
-        TidesDBException.ThrowIfError(result, "failed to purge column family");
-    }
-
-    /// <summary>
-    /// Forces an immediate fsync of the active write-ahead log for this column family.
-    /// Useful for explicit durability control when using SyncMode.None or SyncMode.Interval.
-    /// </summary>
-    public void SyncWal()
-    {
-        var result = NativeMethods.tidesdb_sync_wal(Handle);
-        TidesDBException.ThrowIfError(result, "failed to sync WAL");
-    }
-
-    /// <summary>
-    /// Estimates the computational cost of iterating between two keys.
-    /// The returned value is an opaque double - meaningful only for comparison
-    /// with other values from the same method. Uses only in-memory metadata
-    /// and performs no disk I/O. Key order does not matter.
-    /// </summary>
-    /// <param name="keyA">First key (bound of range).</param>
-    /// <param name="keyB">Second key (bound of range).</param>
-    /// <returns>Estimated traversal cost (higher = more expensive). 0.0 means no overlapping SSTables or memtable entries.</returns>
-    public double RangeCost(ReadOnlySpan<byte> keyA, ReadOnlySpan<byte> keyB)
-    {
-        int result;
-        double cost;
-        unsafe
-        {
-            fixed (byte* keyAPtr = keyA)
-            fixed (byte* keyBPtr = keyB)
-            {
-                result = NativeMethods.tidesdb_range_cost(
-                    Handle,
-                    keyAPtr, (nuint)keyA.Length,
-                    keyBPtr, (nuint)keyB.Length,
-                    out cost);
-            }
-        }
-        TidesDBException.ThrowIfError(result, "failed to estimate range cost");
-        return cost;
-    }
-
-    /// <summary>
-    /// Updates runtime-safe configuration settings for this column family.
-    /// Changes apply to new operations only. Existing SSTables and memtables
-    /// retain their original settings.
+    /// Applies a new configuration to this column family at runtime. Every field may change,
+    /// since byte-wise key ordering keeps all SSTables mergeable; the name and id are preserved.
+    /// The configuration is validated as on create. Throws with <see cref="ErrorCode.Locked"/>
+    /// without waiting if the family is compacting or under another reconfiguration or rename.
     /// </summary>
     /// <param name="config">The new column family configuration.</param>
-    /// <param name="persistToDisk">If true, saves changes to config.ini on disk.</param>
+    /// <param name="persistToDisk">True to persist the configuration in the manifest, false to
+    /// apply it in memory only.</param>
     public void UpdateRuntimeConfig(ColumnFamilyConfig config, bool persistToDisk = true)
     {
-        var nativeConfig = TidesDb.CreateNativeColumnFamilyConfigPublic(config);
+        ArgumentNullException.ThrowIfNull(config);
+        var nativeConfig = config.ToNative();
         var result = NativeMethods.tidesdb_cf_update_runtime_config(
-            Handle, ref nativeConfig, persistToDisk ? 1 : 0);
+            _db.HandleForUse, Handle, ref nativeConfig, persistToDisk ? 1 : 0);
         TidesDBException.ThrowIfError(result, "failed to update runtime config");
     }
 
     /// <summary>
-    /// Gets statistics about this column family.
+    /// Gets statistics about this column family. Memtable figures are database level and live in
+    /// <see cref="DbStats"/>.
     /// </summary>
-    public Stats GetStats()
+    public CfStats GetStats()
     {
-        var result = NativeMethods.tidesdb_get_stats(Handle, out var statsPtr);
-        TidesDBException.ThrowIfError(result, "failed to get stats");
-
-        try
-        {
-            var nativeStats = Marshal.PtrToStructure<NativeStats>(statsPtr);
-            var stats = new Stats
-            {
-                NumLevels = nativeStats.NumLevels,
-                MemtableSize = (ulong)nativeStats.MemtableSize,
-                TotalKeys = nativeStats.TotalKeys,
-                TotalDataSize = nativeStats.TotalDataSize,
-                AvgKeySize = nativeStats.AvgKeySize,
-                AvgValueSize = nativeStats.AvgValueSize,
-                ReadAmp = nativeStats.ReadAmp,
-                HitRate = nativeStats.HitRate,
-                UseBtree = nativeStats.UseBtree != 0,
-                BtreeTotalNodes = nativeStats.BtreeTotalNodes,
-                BtreeMaxHeight = nativeStats.BtreeMaxHeight,
-                BtreeAvgHeight = nativeStats.BtreeAvgHeight,
-                TotalTombstones = nativeStats.TotalTombstones,
-                TombstoneRatio = nativeStats.TombstoneRatio,
-                MaxSstDensity = nativeStats.MaxSstDensity,
-                MaxSstDensityLevel = nativeStats.MaxSstDensityLevel,
-                WalBytesWritten = nativeStats.WalBytesWritten,
-                FlushBytesWritten = nativeStats.FlushBytesWritten,
-                CompactionBytesWritten = nativeStats.CompactionBytesWritten,
-                CompactionBytesRead = nativeStats.CompactionBytesRead,
-                UserBytesWritten = nativeStats.UserBytesWritten,
-                FlushCount = nativeStats.FlushCount,
-                CompactionCount = nativeStats.CompactionCount,
-                Config = ReadColumnFamilyConfig(nativeStats.Config),
-            };
-
-            if (nativeStats.NumLevels > 0)
-            {
-                var levelSizes = new ulong[nativeStats.NumLevels];
-                var levelNumSstables = new int[nativeStats.NumLevels];
-                var levelKeyCounts = new ulong[nativeStats.NumLevels];
-                var levelTombstoneCounts = new ulong[nativeStats.NumLevels];
-
-                if (nativeStats.LevelSizes != nint.Zero)
-                {
-                    for (int i = 0; i < nativeStats.NumLevels; i++)
-                    {
-                        levelSizes[i] = (ulong)Marshal.ReadIntPtr(nativeStats.LevelSizes, i * nint.Size);
-                    }
-                }
-
-                if (nativeStats.LevelNumSstables != nint.Zero)
-                {
-                    for (int i = 0; i < nativeStats.NumLevels; i++)
-                    {
-                        levelNumSstables[i] = Marshal.ReadInt32(nativeStats.LevelNumSstables, i * sizeof(int));
-                    }
-                }
-
-                if (nativeStats.LevelKeyCounts != nint.Zero)
-                {
-                    for (int i = 0; i < nativeStats.NumLevels; i++)
-                    {
-                        levelKeyCounts[i] = (ulong)Marshal.ReadInt64(nativeStats.LevelKeyCounts, i * sizeof(ulong));
-                    }
-                }
-
-                if (nativeStats.LevelTombstoneCounts != nint.Zero)
-                {
-                    for (int i = 0; i < nativeStats.NumLevels; i++)
-                    {
-                        levelTombstoneCounts[i] = (ulong)Marshal.ReadInt64(nativeStats.LevelTombstoneCounts, i * sizeof(ulong));
-                    }
-                }
-
-                return stats with
-                {
-                    LevelSizes = levelSizes,
-                    LevelNumSstables = levelNumSstables,
-                    LevelKeyCounts = levelKeyCounts,
-                    LevelTombstoneCounts = levelTombstoneCounts,
-                };
-            }
-
-            return stats;
-        }
-        finally
-        {
-            NativeMethods.tidesdb_free_stats(statsPtr);
-        }
+        _db.ThrowIfClosed();
+        var native = new NativeCfStats();
+        var result = NativeMethods.tidesdb_get_cf_stats(Handle, ref native);
+        TidesDBException.ThrowIfError(result, "failed to get column family stats");
+        return CfStats.FromNative(native);
     }
 
-    private static ColumnFamilyConfig? ReadColumnFamilyConfig(nint configPtr)
+    /// <summary>
+    /// Estimates the number of distinct keys in this column family.
+    /// </summary>
+    /// <returns>The estimated distinct key count.</returns>
+    public ulong EstimateCardinality()
     {
-        if (configPtr == nint.Zero) return null;
-        var n = Marshal.PtrToStructure<NativeColumnFamilyConfig>(configPtr);
-        return ColumnFamilyConfig.FromNative(n);
+        _db.ThrowIfClosed();
+        var result = NativeMethods.tidesdb_cf_estimate_cardinality(Handle, out var estimate);
+        TidesDBException.ThrowIfError(result, "failed to estimate cardinality");
+        return estimate;
+    }
+
+    /// <summary>
+    /// Describes the key range [keyA, keyB) for a query planner, reporting both what a scan of it
+    /// would cost and how many live keys it holds, from one layout snapshot. The count includes
+    /// data still in the memtables. A range small enough to walk is counted exactly; a wider one is
+    /// estimated from SSTable metadata.
+    /// </summary>
+    /// <param name="keyA">Inclusive range start.</param>
+    /// <param name="keyB">Exclusive range end.</param>
+    /// <returns>The range statistics.</returns>
+    public RangeStats GetRangeStats(ReadOnlySpan<byte> keyA, ReadOnlySpan<byte> keyB)
+    {
+        var dbHandle = _db.HandleForUse;
+        int result;
+        NativeRangeStats native;
+        unsafe
+        {
+            fixed (byte* aPtr = keyA)
+            fixed (byte* bPtr = keyB)
+            {
+                result = NativeMethods.tidesdb_range_stats(
+                    dbHandle, Handle,
+                    aPtr, (nuint)keyA.Length,
+                    bPtr, (nuint)keyB.Length,
+                    out native);
+            }
+        }
+        TidesDBException.ThrowIfError(result, "failed to get range stats");
+        return new RangeStats
+        {
+            SstablesOverlapping = native.SstablesOverlapping,
+            EstimatedKeys = native.EstimatedKeys,
+            KeysExact = native.KeysExact != 0
+        };
     }
 }

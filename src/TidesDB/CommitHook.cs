@@ -23,29 +23,41 @@ namespace TidesDB;
 public sealed class CommitOp
 {
     /// <summary>
-    /// The key data.
+    /// The key, or the inclusive lower bound of a range or prefix delete.
     /// </summary>
     public byte[] Key { get; init; } = [];
 
     /// <summary>
-    /// The value data (null for deletes).
+    /// The value. Null for every kind of delete.
     /// </summary>
     public byte[]? Value { get; init; }
 
     /// <summary>
-    /// Time-to-live for the key-value pair (0 = no expiry).
+    /// The exclusive upper bound of a range or prefix delete, so every key in
+    /// [<see cref="Key"/>, RangeEnd) was deleted. Null for every other operation, and for a range
+    /// delete with no upper bound, which arrives like a point delete of its lower bound.
+    /// </summary>
+    public byte[]? RangeEnd { get; init; }
+
+    /// <summary>
+    /// The absolute expiry as a Unix timestamp in seconds, as the engine stored it rather than the
+    /// lifetime passed to <see cref="Transaction.Put(ColumnFamily, ReadOnlySpan{byte}, ReadOnlySpan{byte}, long)"/>,
+    /// or -1 when the entry never expires.
     /// </summary>
     public long Ttl { get; init; }
 
     /// <summary>
-    /// True if this is a delete operation, false for put.
+    /// True for a delete of any kind (point, single, range or prefix), false for a put.
     /// </summary>
     public bool IsDelete { get; init; }
 }
 
 /// <summary>
-/// Callback invoked synchronously after a transaction commits to a column family.
-/// The callback receives the full batch of operations for that CF atomically.
+/// Callback invoked synchronously on the committing thread after a transaction commits to a column
+/// family, with the full batch of operations for that column family. Commits on different threads
+/// may run the hook concurrently, so calls can arrive out of <paramref name="commitSeq"/> order.
+/// An exception thrown by the callback is reported to the engine as a failure, which it logs; the
+/// commit is not undone.
 /// </summary>
 /// <param name="ops">Array of committed operations.</param>
 /// <param name="commitSeq">Monotonic commit sequence number.</param>

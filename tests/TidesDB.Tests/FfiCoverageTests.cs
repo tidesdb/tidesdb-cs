@@ -14,47 +14,35 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-using System.Text;
+using System.Runtime.InteropServices;
 using Xunit;
 
 namespace TidesDB.Tests;
 
 /// <summary>
-/// Tests for FFI surface added to track db.h -- write-amplification stats, ErrorCode.Busy,
-/// init/finalize, open-file limit, compression availability, background-work cancellation,
-/// INI config round-trip, finish-compactions-on-close, and comparator registration.
+/// Tests for the db.h surface outside transactions and iterators: the library helpers, every error
+/// code, configuration defaults, column family management and every statistics call.
 /// </summary>
-public class FfiCoverageTests : IDisposable
+public class FfiCoverageTests : DatabaseTestBase
 {
-    private readonly string _testDbPath;
-    private TidesDb? _db;
-
-    public FfiCoverageTests()
-    {
-        _testDbPath = Path.Combine(Path.GetTempPath(), $"tidesdb_new_{Guid.NewGuid()}");
-    }
-
-    public void Dispose()
-    {
-        _db?.Dispose();
-        if (Directory.Exists(_testDbPath))
-        {
-            Directory.Delete(_testDbPath, true);
-        }
-    }
-
-    private TidesDb OpenDatabase()
-    {
-        _db = TidesDb.Open(new Config { DbPath = _testDbPath });
-        return _db;
-    }
-
     // Library-level helpers
+
+    [Fact]
+    public void LoadedLibrary_ExportsTheTargetedApi()
+    {
+        // tidesdb_txn_set_write_base first appeared in the release this binding targets, so a
+        // stale library picked up from a system path is caught here
+        var handle = NativeLibrary.Load("libtidesdb", typeof(TidesDb).Assembly, null);
+        Assert.True(NativeLibrary.TryGetExport(handle, "tidesdb_txn_set_write_base", out _));
+        Assert.True(NativeLibrary.TryGetExport(handle, "tidesdb_txn_get_latest", out _));
+        Assert.False(NativeLibrary.TryGetExport(handle, "tidesdb_init", out _));
+        Assert.Equal("10.3.0", Library.TidesDbVersion);
+    }
 
     [Fact]
     public void Library_RaiseOpenFileLimit_ReportsCeiling()
     {
-        // Querying with <= 0 just reports the current ceiling without changing it.
+        // querying with <= 0 just reports the current ceiling without changing it
         var ceiling = Library.RaiseOpenFileLimit(0);
         Assert.True(ceiling > 0);
     }
@@ -66,324 +54,547 @@ public class FfiCoverageTests : IDisposable
     }
 
     [Fact]
-    public void Library_IsCompressionAvailable_Lz4_MatchesUsableAlgorithm()
+    public void Library_StrError_DescribesEveryCode()
     {
-        // Whatever the build reports as available must actually be usable for a CF.
-        if (Library.IsCompressionAvailable(CompressionAlgorithm.Lz4))
+        foreach (var code in Enum.GetValues<ErrorCode>())
         {
-            using var db = OpenDatabase();
-            db.CreateColumnFamily("lz4_cf", new ColumnFamilyConfig
-            {
-                CompressionAlgorithm = CompressionAlgorithm.Lz4
-            });
-            Assert.NotNull(db.GetColumnFamily("lz4_cf"));
+            Assert.False(string.IsNullOrEmpty(Library.StrError(code)));
         }
+        Assert.NotEqual(Library.StrError(ErrorCode.NotFound), Library.StrError(ErrorCode.Conflict));
     }
 
     [Fact]
-    public void Library_Initialize_IsIdempotentAfterOpen()
+    public void Library_StallReasonAndIoClassNames_AreStable()
     {
-        // Opening a database lazily initializes the library, so a subsequent explicit
-        // Initialize() is a no-op and must report "already initialized" rather than throw.
-        using var db = OpenDatabase();
-        Assert.False(Library.Initialize());
-    }
-
-    // ErrorCode.Busy
-
-    [Fact]
-    public void ErrorCode_Busy_HasExpectedValue()
-    {
-        Assert.Equal(-14, (int)ErrorCode.Busy);
-        var ex = new TidesDBException(ErrorCode.Busy, "ctx");
-        Assert.Equal(ErrorCode.Busy, ex.ErrorCode);
-        Assert.Contains("busy", ex.Message);
-    }
-
-    // ErrorCode.Precondition (TDB_ERR_PRECONDITION = -15)
-
-    [Fact]
-    public void ErrorCode_Precondition_HasExpectedValue()
-    {
-        Assert.Equal(-15, (int)ErrorCode.Precondition);
-        var ex = new TidesDBException(ErrorCode.Precondition, "ctx");
-        Assert.Equal(ErrorCode.Precondition, ex.ErrorCode);
-        Assert.Contains("precondition", ex.Message);
-    }
-
-    // finish_compactions_on_close ABI field
-
-    [Fact]
-    public void Config_FinishCompactionsOnClose_OpensAndCloses()
-    {
-        var db = TidesDb.Open(new Config
+        foreach (var reason in Enum.GetValues<StallReason>())
         {
-            DbPath = _testDbPath,
-            FinishCompactionsOnClose = true
+            var name = Library.StallReasonName(reason);
+            Assert.False(string.IsNullOrEmpty(name));
+            Assert.NotEqual("unknown", name);
+        }
+        foreach (var ioClass in Enum.GetValues<IoClass>())
+        {
+            var name = Library.IoClassName(ioClass);
+            Assert.False(string.IsNullOrEmpty(name));
+            Assert.NotEqual("unknown", name);
+        }
+        Assert.Equal("unknown", Library.StallReasonName((StallReason)99));
+    }
+
+    // Error codes
+
+    [Fact]
+    public void ErrorCode_MatchesTheCHeader()
+    {
+        Assert.Equal(0, (int)ErrorCode.Success);
+        Assert.Equal(-1, (int)ErrorCode.Memory);
+        Assert.Equal(-2, (int)ErrorCode.InvalidArgs);
+        Assert.Equal(-3, (int)ErrorCode.NotFound);
+        Assert.Equal(-4, (int)ErrorCode.Io);
+        Assert.Equal(-5, (int)ErrorCode.Corruption);
+        Assert.Equal(-6, (int)ErrorCode.Exists);
+        Assert.Equal(-7, (int)ErrorCode.Conflict);
+        Assert.Equal(-8, (int)ErrorCode.TooLarge);
+        Assert.Equal(-9, (int)ErrorCode.MemoryLimit);
+        Assert.Equal(-10, (int)ErrorCode.InvalidDb);
+        Assert.Equal(-11, (int)ErrorCode.Unknown);
+        Assert.Equal(-12, (int)ErrorCode.Locked);
+        Assert.Equal(-13, (int)ErrorCode.Readonly);
+        Assert.Equal(-14, (int)ErrorCode.TxnExpired);
+        Assert.Equal(-15, (int)ErrorCode.NoSpace);
+        Assert.Equal(-16, (int)ErrorCode.TxnAborted);
+        Assert.Equal(-17, (int)ErrorCode.TooOld);
+        Assert.Equal(-18, (int)ErrorCode.RootExecution);
+    }
+
+    [Fact]
+    public void Exception_LockedIsRetryable()
+    {
+        var locked = new TidesDBException(ErrorCode.Locked, "ctx");
+        Assert.True(locked.IsRetryable);
+        Assert.Contains("ctx", locked.Message);
+        Assert.False(new TidesDBException(ErrorCode.Conflict).IsRetryable);
+        Assert.Contains("-18", new TidesDBException(ErrorCode.RootExecution).Message);
+    }
+
+    [Fact]
+    public void Open_SameDirectoryTwice_IsLocked()
+    {
+        OpenDatabase();
+        var ex = Assert.Throws<TidesDBException>(() => TidesDb.Open(new Config { DbPath = TestDbPath }));
+        Assert.Equal(ErrorCode.Locked, ex.ErrorCode);
+        Assert.True(ex.IsRetryable);
+    }
+
+    // Configuration
+
+    [Fact]
+    public void Config_Defaults_ComeFromTheLibrary()
+    {
+        var config = Config.Default(TestDbPath);
+        Assert.True(config.NumFlushThreads > 0);
+        Assert.True(config.NumCompactionThreads > 0);
+        Assert.True(config.BlockCacheSize > 0);
+        Assert.True(config.MaxOpenSstables > 0);
+        Assert.True(config.MemtableWriteBufferSize > 0);
+        Assert.True(config.ValueSeparationThreshold > 0);
+        Assert.True(config.VlogSegmentSize > 0);
+        Assert.Equal(SyncMode.None, config.MemtableSyncMode);
+        Assert.Equal(0, config.TxnTimeoutSeconds);
+    }
+
+    [Fact]
+    public void Config_EveryField_IsAcceptedAtOpen()
+    {
+        var db = OpenDatabase(new Config
+        {
+            DbPath = TestDbPath,
+            NumFlushThreads = 1,
+            NumCompactionThreads = 1,
+            LogLevel = LogLevel.Error,
+            BlockCacheSize = 8 * 1024 * 1024,
+            MaxOpenSstables = 128,
+            LogToFile = true,
+            LogTruncationAt = 1024 * 1024,
+            MemtableWriteBufferSize = 4 * 1024 * 1024,
+            MemtableSkipListMaxLevel = 10,
+            MemtableSkipListProbability = 0.5f,
+            MemtableSyncMode = SyncMode.Interval,
+            MemtableSyncIntervalUs = 50_000,
+            ValueSeparationThreshold = 512,
+            VlogSegmentSize = 64 * 1024 * 1024,
+            MemtableL0QueueStallThreshold = 8,
+            MemtableIdleFlushSeconds = 5,
+            TxnTimeoutSeconds = 60
         });
-        db.CreateColumnFamily("cf");
-        var cf = db.GetColumnFamily("cf")!;
-        using (var txn = db.BeginTransaction())
+        var cf = CreateCf(db, "cf");
+        PutAll(db, cf, ("k", "v"));
+        Assert.True(File.Exists(Path.Combine(TestDbPath, "LOG")));
+    }
+
+    [Fact]
+    public void ColumnFamilyConfig_RoundTripsThroughStats()
+    {
+        var db = OpenDatabase();
+        var pipeline = Library.IsCompressionAvailable(CompressionAlgorithm.Zstd)
+            ? new[] { CompressionAlgorithm.Zstd }
+            : Array.Empty<CompressionAlgorithm>();
+        var config = new ColumnFamilyConfig
         {
-            txn.Put(cf, "k"u8.ToArray(), "v"u8.ToArray());
-            txn.Commit();
-        }
-        // The struct layout fix means close reads a valid flag (no OOB read / corruption).
+            LevelSizeRatio = 8,
+            MinLevels = 3,
+            DividingLevelOffset = 2,
+            KeepValuesInline = true,
+            BtreeKlogBlockSize = 8192,
+            EncodingPipeline = pipeline,
+            EnableBloomFilter = true,
+            BloomFpr = 0.005,
+            DefaultIsolationLevel = IsolationLevel.Snapshot,
+            L1FileCountTrigger = 6,
+            TombstoneDensityTrigger = 0.25,
+            TombstoneDensityMinEntries = 128
+        };
+        var cf = CreateCf(db, "cf", config);
+
+        var got = cf.GetStats().Config;
+        Assert.Equal(8UL, got.LevelSizeRatio);
+        Assert.Equal(3, got.MinLevels);
+        Assert.Equal(2, got.DividingLevelOffset);
+        Assert.True(got.KeepValuesInline);
+        Assert.Equal(8192UL, got.BtreeKlogBlockSize);
+        Assert.Equal(pipeline, got.EncodingPipeline);
+        Assert.Equal(0.005, got.BloomFpr);
+        Assert.Equal(IsolationLevel.Snapshot, got.DefaultIsolationLevel);
+        Assert.Equal(6, got.L1FileCountTrigger);
+        Assert.Equal(0.25, got.TombstoneDensityTrigger);
+        Assert.Equal(128UL, got.TombstoneDensityMinEntries);
+    }
+
+    [Fact]
+    public void ColumnFamilyConfig_CompressionAlgorithmIsAOneStagePipeline()
+    {
+        var lz4 = new ColumnFamilyConfig { CompressionAlgorithm = CompressionAlgorithm.Lz4 };
+        Assert.Equal(new[] { CompressionAlgorithm.Lz4 }, lz4.EncodingPipeline);
+        var none = new ColumnFamilyConfig { CompressionAlgorithm = CompressionAlgorithm.None };
+        Assert.Empty(none.EncodingPipeline);
+        Assert.Equal(CompressionAlgorithm.None, none.CompressionAlgorithm);
+    }
+
+    [Fact]
+    public void ColumnFamilyConfig_TooManyStages_IsRejected()
+    {
+        var db = OpenDatabase();
+        var config = new ColumnFamilyConfig
+        {
+            EncodingPipeline = Enumerable.Repeat(CompressionAlgorithm.Lz4, 9).ToArray()
+        };
+        var ex = Assert.Throws<TidesDBException>(() => db.CreateColumnFamily("cf", config));
+        Assert.Equal(ErrorCode.InvalidArgs, ex.ErrorCode);
+    }
+
+    [Fact]
+    public void UpdateRuntimeConfig_InvalidConfig_IsRejected()
+    {
+        var db = OpenDatabase();
+        var cf = CreateCf(db, "cf");
+        var ex = Assert.Throws<TidesDBException>(() =>
+            cf.UpdateRuntimeConfig(new ColumnFamilyConfig { LevelSizeRatio = 1 }));
+        Assert.Equal(ErrorCode.InvalidArgs, ex.ErrorCode);
+    }
+
+    // Column family management
+
+    [Fact]
+    public void CreateColumnFamily_ExistingName_IsExists()
+    {
+        var db = OpenDatabase();
+        CreateCf(db, "cf");
+        var ex = Assert.Throws<TidesDBException>(() => db.CreateColumnFamily("cf"));
+        Assert.Equal(ErrorCode.Exists, ex.ErrorCode);
+    }
+
+    [Fact]
+    public void DropColumnFamily_Missing_IsNotFound()
+    {
+        var db = OpenDatabase();
+        var ex = Assert.Throws<TidesDBException>(() => db.DropColumnFamily("missing"));
+        Assert.Equal(ErrorCode.NotFound, ex.ErrorCode);
+    }
+
+    [Fact]
+    public void CloneColumnFamily_IsAPointInTimeCopy()
+    {
+        var db = OpenDatabase();
+        var src = CreateCf(db, "src");
+        PutAll(db, src, ("a", "1"));
+        db.CloneColumnFamily("src", "copy");
+        PutAll(db, src, ("b", "2"));
+
+        var copy = db.GetColumnFamily("copy")!;
+        Assert.Equal("copy", copy.Name);
+        using var read = db.BeginTransaction();
+        Assert.Equal("1", S(read.Get(copy, B("a"))));
+        Assert.Null(read.Get(copy, B("b")));
+
+        var ex = Assert.Throws<TidesDBException>(() => db.CloneColumnFamily("src", "copy"));
+        Assert.Equal(ErrorCode.Exists, ex.ErrorCode);
+    }
+
+    [Fact]
+    public void RenameColumnFamily_KeepsExistingHandlesValid()
+    {
+        var db = OpenDatabase();
+        var cf = CreateCf(db, "before");
+        PutAll(db, cf, ("k", "v"));
+        db.RenameColumnFamily("before", "after");
+
+        Assert.Equal("before", cf.Name);
+        using var read = db.BeginTransaction();
+        Assert.Equal("v", S(read.Get(cf, B("k"))));
+        Assert.Contains("after", db.ListColumnFamilies());
+        Assert.DoesNotContain("before", db.ListColumnFamilies());
+    }
+
+    [Fact]
+    public void ColumnFamilies_PersistAcrossReopen()
+    {
+        var db = OpenDatabase();
+        var cf = CreateCf(db, "persist", new ColumnFamilyConfig { L1FileCountTrigger = 7 });
+        PutAll(db, cf, ("k", "v"));
         db.Dispose();
-    }
 
-    // CancelBackgroundWork
-
-    [Fact]
-    public void CancelBackgroundWork_ShouldSucceed()
-    {
-        using var db = OpenDatabase();
-        db.CreateColumnFamily("cf");
-        var cf = db.GetColumnFamily("cf")!;
-        using (var txn = db.BeginTransaction())
-        {
-            txn.Put(cf, "k"u8.ToArray(), "v"u8.ToArray());
-            txn.Commit();
-        }
-        db.CancelBackgroundWork();
-    }
-
-    // Write-amplification stats (struct tail fields)
-
-    [Fact]
-    public void GetStats_WriteAmpFields_ArePopulatedAfterFlush()
-    {
-        using var db = OpenDatabase();
-        db.CreateColumnFamily("wa_cf", new ColumnFamilyConfig { WriteBufferSize = 64 * 1024 });
-        var cf = db.GetColumnFamily("wa_cf")!;
-
-        using (var txn = db.BeginTransaction())
-        {
-            for (int i = 0; i < 500; i++)
-            {
-                txn.Put(cf, Encoding.UTF8.GetBytes($"key{i:D5}"), Encoding.UTF8.GetBytes($"value{i}"));
-            }
-            txn.Commit();
-        }
-        cf.FlushMemtable();
-
-        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
-        while (cf.IsFlushing() && DateTime.UtcNow < deadline) Thread.Sleep(50);
-
-        var stats = cf.GetStats();
-        // user_bytes_written counts logical committed key+value bytes; must be non-zero.
-        Assert.True(stats.UserBytesWritten > 0, "expected UserBytesWritten > 0 after commits");
-        Assert.True(stats.WalBytesWritten > 0, "expected WalBytesWritten > 0 in per-CF (non-unified) mode");
+        db = OpenDatabase();
+        cf = db.GetColumnFamily("persist")!;
+        Assert.Equal(7, cf.GetStats().Config.L1FileCountTrigger);
+        using var read = db.BeginTransaction();
+        Assert.Equal("v", S(read.Get(cf, B("k"))));
     }
 
     [Fact]
-    public void GetDbStats_WriteAmpFields_AreReadable()
+    public void Backup_IsDirectlyOpenable()
     {
-        using var db = OpenDatabase();
-        db.CreateColumnFamily("cf");
-        var cf = db.GetColumnFamily("cf")!;
-        using (var txn = db.BeginTransaction())
-        {
-            txn.Put(cf, "k"u8.ToArray(), "v"u8.ToArray());
-            txn.Commit();
-        }
+        var db = OpenDatabase();
+        var cf = CreateCf(db, "cf");
+        PutAll(db, cf, ("k", "v"));
 
-        var stats = db.GetDbStats();
-        // Reading these tail fields proves the NativeDbStats layout matches the C struct
-        // (a short struct would have corrupted memory on the native write - the
-        // primary_epoch/seen_epoch fencing fields sit between replica_mode and the WA counters).
-        Assert.True(stats.UserBytesWritten > 0);
-        Assert.True(stats.UwalBytesWritten == 0, "unified WAL volume is 0 when unified mode is off");
-        // Single-writer fencing epochs are local-mode quiet (no object store, no lease).
-        Assert.False(stats.ReplicaMode);
-        Assert.Equal(0UL, stats.PrimaryEpoch);
-        Assert.Equal(0UL, stats.SeenEpoch);
+        var backupPath = NewTempPath("backup");
+        db.Backup(backupPath);
+
+        using var restored = TidesDb.Open(new Config { DbPath = backupPath, LogLevel = LogLevel.Warn });
+        var restoredCf = restored.GetColumnFamily("cf")!;
+        using var read = restored.BeginTransaction();
+        Assert.Equal("v", S(read.Get(restoredCf, B("k"))));
     }
 
-    // Object store mode db stats (filesystem connector)
+    // Maintenance
 
     [Fact]
-    public void GetDbStats_ObjectStoreMode_ReportsConnectorAndFencingFields()
+    public void Compact_RunsAndKeepsTheData()
     {
-        var osRoot = Path.Combine(Path.GetTempPath(), $"tidesdb_os_{Guid.NewGuid()}");
-        Directory.CreateDirectory(osRoot);
-        try
+        var db = OpenDatabase();
+        var cf = CreateCf(db, "cf");
+        for (int batch = 0; batch < 3; batch++)
         {
-            using var db = TidesDb.Open(new Config
-            {
-                DbPath = _testDbPath,
-                ObjectStoreConfig = new ObjectStoreConfig
-                {
-                    ConnectorType = ObjectStoreConnectorType.Filesystem,
-                    FsRootDir = osRoot
-                }
-            });
-            db.CreateColumnFamily("cf");
-            var cf = db.GetColumnFamily("cf")!;
             using (var txn = db.BeginTransaction())
             {
-                txn.Put(cf, "k"u8.ToArray(), "v"u8.ToArray());
+                for (int i = 0; i < 50; i++)
+                {
+                    txn.Put(cf, B($"k{batch}-{i:D3}"), B("v"));
+                }
                 txn.Commit();
             }
+            db.FlushMemtable();
+        }
+        WaitForFlush(db);
 
-            var stats = db.GetDbStats();
-            // Object store mode reads the full tail of the struct -- connector name plus the
-            // fencing/upload fields all decode at the correct offsets.
-            Assert.True(stats.ObjectStoreEnabled);
-            Assert.False(string.IsNullOrEmpty(stats.ObjectStoreConnector));
-            // A fresh non-replica primary holds no acquired lease; the fencing fields decode at
-            // the right offsets and the connector name (struct tail) is intact.
-            Assert.False(stats.ReplicaMode);
-        }
-        finally
-        {
-            if (Directory.Exists(osRoot)) Directory.Delete(osRoot, true);
-        }
+        RetryWhileLocked(cf.Compact);
+        Assert.True(cf.GetStats().CompactionCount >= 1);
+        Assert.True(db.GetDbStats().CompactionCount >= 1);
+
+        using var read = db.BeginTransaction();
+        Assert.NotNull(read.Get(cf, B("k1-025")));
     }
 
-    // INI config round-trip
+    // Statistics
 
     [Fact]
-    public void CfConfig_SaveAndLoadIni_RoundTrips()
+    public void CfStats_TrackUnflushedAndFlushedKeys()
     {
-        var iniFile = Path.Combine(Path.GetTempPath(), $"tidesdb_cfg_{Guid.NewGuid()}.ini");
-        try
+        var db = OpenDatabase();
+        var cf = CreateCf(db, "cf");
+        using (var txn = db.BeginTransaction())
         {
-            var original = new ColumnFamilyConfig
+            for (int i = 0; i < 100; i++)
             {
-                WriteBufferSize = 32 * 1024 * 1024,
-                CompressionAlgorithm = CompressionAlgorithm.Zstd,
-                BloomFpr = 0.005,
-                MinLevels = 7,
-                UseBtree = true
-            };
-
-            original.SaveToIni(iniFile, "mycf");
-            Assert.True(File.Exists(iniFile));
-
-            var loaded = ColumnFamilyConfig.LoadFromIni(iniFile, "mycf");
-            Assert.Equal(original.WriteBufferSize, loaded.WriteBufferSize);
-            Assert.Equal(original.CompressionAlgorithm, loaded.CompressionAlgorithm);
-            Assert.Equal(original.BloomFpr, loaded.BloomFpr);
-            Assert.Equal(original.MinLevels, loaded.MinLevels);
-            Assert.Equal(original.UseBtree, loaded.UseBtree);
-        }
-        finally
-        {
-            if (File.Exists(iniFile)) File.Delete(iniFile);
-        }
-    }
-
-    [Fact]
-    public void CfConfig_LoadFromIni_UsableForCreate()
-    {
-        var iniFile = Path.Combine(Path.GetTempPath(), $"tidesdb_cfg_{Guid.NewGuid()}.ini");
-        try
-        {
-            new ColumnFamilyConfig { CompressionAlgorithm = CompressionAlgorithm.Lz4 }
-                .SaveToIni(iniFile, "section1");
-            var loaded = ColumnFamilyConfig.LoadFromIni(iniFile, "section1");
-
-            using var db = OpenDatabase();
-            db.CreateColumnFamily("from_ini", loaded);
-            Assert.NotNull(db.GetColumnFamily("from_ini"));
-        }
-        finally
-        {
-            if (File.Exists(iniFile)) File.Delete(iniFile);
-        }
-    }
-
-    // Comparator registration
-
-    [Fact]
-    public void RegisterBuiltInComparator_UnderCustomName_ShouldRegister()
-    {
-        using var db = OpenDatabase();
-        db.RegisterBuiltInComparator("my_uint64", BuiltInComparator.Uint64);
-        Assert.True(db.GetComparator("my_uint64"));
-    }
-
-    [Fact]
-    public void RegisterBuiltInComparator_DrivesCorrectOrdering()
-    {
-        using var db = OpenDatabase();
-        db.RegisterBuiltInComparator("reverse_alias", BuiltInComparator.ReverseMemcmp);
-        db.CreateColumnFamily("rev_cf", new ColumnFamilyConfig { ComparatorName = "reverse_alias" });
-        var cf = db.GetColumnFamily("rev_cf")!;
-
-        using (var txn = db.BeginTransaction())
-        {
-            txn.Put(cf, "a"u8.ToArray(), "1"u8.ToArray());
-            txn.Put(cf, "b"u8.ToArray(), "2"u8.ToArray());
-            txn.Put(cf, "c"u8.ToArray(), "3"u8.ToArray());
+                txn.Put(cf, B($"key{i:D4}"), B($"value{i}"));
+            }
             txn.Commit();
         }
 
-        using var readTxn = db.BeginTransaction();
-        using var iter = readTxn.NewIterator(cf);
-        iter.SeekToFirst();
-        Assert.True(iter.Valid());
-        // Reverse comparator => "c" sorts first.
-        Assert.Equal("c", Encoding.UTF8.GetString(iter.Key()));
+        Assert.Equal(100UL, cf.GetStats().UnflushedKeyCount);
+
+        db.FlushMemtable();
+        WaitForFlush(db);
+
+        var stats = cf.GetStats();
+        Assert.Equal(100UL, stats.TotalKeys);
+        Assert.Equal(0UL, stats.UnflushedKeyCount);
+        Assert.True(stats.NumLevels >= 1);
+        Assert.Equal(stats.NumLevels, stats.LevelSizes.Length);
+        Assert.Equal(stats.NumLevels, stats.LevelNumSstables.Length);
+        Assert.True(stats.LevelSizes.Sum(s => (decimal)s) == stats.TotalDataSize);
+        Assert.True(stats.UserBytesWritten > 0);
+        Assert.True(stats.FlushBytesWritten > 0);
+        Assert.True(stats.AvgKeySize > 0);
+        Assert.True(stats.BtreeTotalNodes > 0);
     }
 
     [Fact]
-    public void RegisterComparator_ManagedDelegate_ShouldRegisterAndOrder()
+    public void DbStats_DescribeTheSharedStructures()
     {
-        using var db = OpenDatabase();
-        int callCount = 0;
+        var db = OpenDatabase();
+        var cf = CreateCf(db, "cf");
+        CreateCf(db, "cf2");
+        PutAll(db, cf, ("k", "v"));
 
-        // Order purely by key length, then by bytes (a total order).
-        db.RegisterComparator("by_length", (k1, k2) =>
+        var stats = db.GetDbStats();
+        Assert.Equal(2, stats.NumColumnFamilies);
+        Assert.True(stats.GlobalSeq > 0);
+        Assert.True(stats.MemtableBytes > 0);
+        Assert.True(stats.UserBytesWritten > 0);
+        Assert.True(stats.WalBytesWritten > 0);
+        Assert.True(stats.NextCfIndex >= 2);
+
+        db.FlushMemtable();
+        WaitForFlush(db);
+        stats = db.GetDbStats();
+        Assert.True(stats.FlushCount >= 1);
+        Assert.True(stats.TotalSstableCount >= 1);
+        Assert.False(stats.IsFlushing);
+    }
+
+    [Fact]
+    public void DbStats_CountActiveTransactionsAndSnapshots()
+    {
+        var db = OpenDatabase();
+        CreateCf(db, "cf");
+        using var txn = db.BeginTransaction(IsolationLevel.RepeatableRead);
+        var stats = db.GetDbStats();
+        Assert.True(stats.ActiveTxnCount >= 1);
+        Assert.True(stats.MinSnapshotSeq <= txn.ReadSnapshot);
+    }
+
+    [Fact]
+    public void CacheStats_AreReadable()
+    {
+        var db = OpenDatabase();
+        var cf = CreateCf(db, "cf");
+        PutAll(db, cf, ("k", "v"));
+        db.FlushMemtable();
+        WaitForFlush(db);
+        using (var read = db.BeginTransaction())
         {
-            Interlocked.Increment(ref callCount);
-            if (k1.Length != k2.Length) return k1.Length - k2.Length;
-            return k1.SequenceCompareTo(k2);
-        });
+            Assert.NotNull(read.Get(cf, B("k")));
+        }
 
-        Assert.True(db.GetComparator("by_length"));
+        var stats = db.GetCacheStats();
+        Assert.True(stats.Enabled);
+        Assert.True(stats.NumPartitions > 0);
+        Assert.InRange(stats.HitRate, 0.0, 1.0);
+    }
 
-        db.CreateColumnFamily("len_cf", new ColumnFamilyConfig { ComparatorName = "by_length" });
-        var cf = db.GetColumnFamily("len_cf")!;
+    [Fact]
+    public void StallStats_ReportEveryReason()
+    {
+        var db = OpenDatabase();
+        var cf = CreateCf(db, "cf");
+        PutAll(db, cf, ("k", "v"));
 
+        var stalls = db.GetStallStats();
+        Assert.Equal(5, stalls.All.Count);
+        foreach (var (reason, stat) in stalls.All)
+        {
+            Assert.Equal(stat, stalls[reason]);
+            Assert.True(stat.MaxUs <= stat.TotalUs || stat.Count == 0);
+        }
+    }
+
+    [Fact]
+    public void IoStats_CountSstableWritesAfterAFlush()
+    {
+        var db = OpenDatabase();
+        var cf = CreateCf(db, "cf");
+        PutAll(db, cf, ("k", "v"));
+        db.Checkpoint();
+
+        var io = db.GetIoStats();
+        Assert.Equal(3, io.All.Count);
+        Assert.True(io[IoClass.Sstable].Ops > 0);
+        Assert.True(io[IoClass.Sstable].Bytes > 0);
+        Assert.True(io[IoClass.Wal].Bytes > 0);
+    }
+
+    [Fact]
+    public void KlogEncodingStats_ReportThePipelineUsed()
+    {
+        var db = OpenDatabase();
+        var algorithm = Library.IsCompressionAvailable(CompressionAlgorithm.Lz4)
+            ? CompressionAlgorithm.Lz4
+            : CompressionAlgorithm.None;
+        var cf = CreateCf(db, "cf", new ColumnFamilyConfig { CompressionAlgorithm = algorithm });
         using (var txn = db.BeginTransaction())
         {
-            txn.Put(cf, "ccc"u8.ToArray(), "3"u8.ToArray());
-            txn.Put(cf, "a"u8.ToArray(), "1"u8.ToArray());
-            txn.Put(cf, "bb"u8.ToArray(), "2"u8.ToArray());
+            for (int i = 0; i < 200; i++)
+            {
+                txn.Put(cf, B($"key{i:D4}"), B(new string('x', 64)));
+            }
+            txn.Commit();
+        }
+        db.FlushMemtable();
+        WaitForFlush(db);
+
+        var stats = db.GetKlogEncodingStats();
+        Assert.NotEmpty(stats);
+        var expected = algorithm == CompressionAlgorithm.None ? Array.Empty<byte>() : new[] { (byte)algorithm };
+        var entry = Assert.Single(stats, s => s.Ids.SequenceEqual(expected));
+        Assert.True(entry.ItemCount >= 1);
+        Assert.True(entry.LogicalBytes > 0);
+        Assert.True(entry.StoredBytes > 0);
+        Assert.True(entry.Ratio > 0);
+    }
+
+    [Fact]
+    public void VlogEncodingStats_ReportSeparatedValues()
+    {
+        var db = OpenDatabase(new Config { DbPath = TestDbPath, ValueSeparationThreshold = 256, LogLevel = LogLevel.Warn });
+        var cf = CreateCf(db, "cf");
+        using (var txn = db.BeginTransaction())
+        {
+            for (int i = 0; i < 20; i++)
+            {
+                txn.Put(cf, B($"big{i:D2}"), new byte[4096]);
+            }
+            txn.Commit();
+        }
+        db.FlushMemtable();
+        WaitForFlush(db);
+
+        var stats = db.GetVlogEncodingStats();
+        Assert.NotEmpty(stats);
+        Assert.True(stats.Sum(s => (decimal)s.ItemCount) >= 20);
+        Assert.True(db.GetDbStats().VlogValueCount >= 20);
+
+        using var read = db.BeginTransaction();
+        Assert.Equal(4096, read.Get(cf, B("big05"))!.Length);
+    }
+
+    [Fact]
+    public void RangeStats_CountTheLiveKeysInTheRange()
+    {
+        var db = OpenDatabase();
+        var cf = CreateCf(db, "cf");
+        using (var txn = db.BeginTransaction())
+        {
+            for (int i = 0; i < 100; i++)
+            {
+                txn.Put(cf, B($"k{i:D3}"), B("v"));
+            }
             txn.Commit();
         }
 
-        using var readTxn = db.BeginTransaction();
-        using var iter = readTxn.NewIterator(cf);
-        iter.SeekToFirst();
+        var inMemory = cf.GetRangeStats(B("k010"), B("k020"));
+        Assert.Equal(10UL, inMemory.EstimatedKeys);
+        Assert.True(inMemory.KeysExact);
 
-        var order = new List<string>();
-        while (iter.Valid())
+        db.FlushMemtable();
+        WaitForFlush(db);
+        var flushed = cf.GetRangeStats(B("k010"), B("k020"));
+        Assert.True(flushed.SstablesOverlapping >= 1);
+        if (flushed.KeysExact)
         {
-            order.Add(Encoding.UTF8.GetString(iter.Key()));
-            iter.Next();
+            Assert.Equal(10UL, flushed.EstimatedKeys);
         }
-
-        Assert.Equal(new[] { "a", "bb", "ccc" }, order);
-        Assert.True(callCount > 0, "managed comparator delegate should have been invoked");
+        else
+        {
+            Assert.True(flushed.EstimatedKeys > 0);
+        }
     }
 
     [Fact]
-    public void RegisterComparator_NullDelegate_ShouldThrow()
+    public void EstimateCardinality_IsNearTheDistinctKeyCount()
     {
-        using var db = OpenDatabase();
-        Assert.Throws<ArgumentNullException>(() => db.RegisterComparator("bad", null!));
+        var db = OpenDatabase();
+        var cf = CreateCf(db, "cf");
+        using (var txn = db.BeginTransaction())
+        {
+            for (int i = 0; i < 1000; i++)
+            {
+                txn.Put(cf, B($"key{i:D5}"), B("v"));
+            }
+            txn.Commit();
+        }
+        db.FlushMemtable();
+        WaitForFlush(db);
+
+        var estimate = cf.EstimateCardinality();
+        Assert.InRange(estimate, 500UL, 2000UL);
     }
 
     [Fact]
-    public void RegisterComparator_DuplicateName_ShouldThrow()
+    public void IsCompacting_IsFalseWhenIdle()
     {
-        using var db = OpenDatabase();
-        // "memcmp" is auto-registered on open; re-registering must fail with InvalidArgs.
-        var ex = Assert.Throws<TidesDBException>(() =>
-            db.RegisterBuiltInComparator("memcmp", BuiltInComparator.Memcmp));
-        Assert.Equal(ErrorCode.InvalidArgs, ex.ErrorCode);
+        var db = OpenDatabase();
+        var cf = CreateCf(db, "cf");
+        Assert.False(cf.IsCompacting());
+    }
+
+    [Fact]
+    public void Dispose_ThenUse_ThrowsObjectDisposed()
+    {
+        var db = OpenDatabase();
+        var cf = CreateCf(db, "cf");
+        db.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => db.BeginTransaction());
+        Assert.Throws<ObjectDisposedException>(() => cf.GetStats());
     }
 }
