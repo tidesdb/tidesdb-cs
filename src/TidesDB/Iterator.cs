@@ -14,13 +14,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-using System.Runtime.InteropServices;
 using TidesDB.Native;
 
 namespace TidesDB;
 
 /// <summary>
-/// Iterator for traversing key-value pairs in a column family.
+/// Bidirectional cursor over a column family at its transaction's snapshot. Positioning calls
+/// succeed when they run off either end of the column family and leave the iterator invalid, so
+/// check <see cref="Valid"/> after each one. Any call may fail with <see cref="ErrorCode.Locked"/>,
+/// which leaves the position unchanged and is retried. Disposing or resetting the transaction
+/// detaches the iterator, after which <see cref="Valid"/> is false and the other calls fail with
+/// <see cref="ErrorCode.InvalidArgs"/>.
 /// </summary>
 public sealed class Iterator : IDisposable
 {
@@ -38,8 +42,7 @@ public sealed class Iterator : IDisposable
     public void SeekToFirst()
     {
         ThrowIfDisposed();
-        var result = NativeMethods.tidesdb_iter_seek_to_first(_handle);
-        TidesDBException.ThrowIfError(result, "failed to seek to first");
+        CheckPosition(NativeMethods.tidesdb_iter_seek_to_first(_handle), "failed to seek to first");
     }
 
     /// <summary>
@@ -48,12 +51,11 @@ public sealed class Iterator : IDisposable
     public void SeekToLast()
     {
         ThrowIfDisposed();
-        var result = NativeMethods.tidesdb_iter_seek_to_last(_handle);
-        TidesDBException.ThrowIfError(result, "failed to seek to last");
+        CheckPosition(NativeMethods.tidesdb_iter_seek_to_last(_handle), "failed to seek to last");
     }
 
     /// <summary>
-    /// Positions the iterator at the first key >= target key.
+    /// Positions the iterator at the first key &gt;= target key.
     /// </summary>
     public void Seek(ReadOnlySpan<byte> key)
     {
@@ -66,11 +68,11 @@ public sealed class Iterator : IDisposable
                 result = NativeMethods.tidesdb_iter_seek(_handle, keyPtr, (nuint)key.Length);
             }
         }
-        TidesDBException.ThrowIfError(result, "failed to seek");
+        CheckPosition(result, "failed to seek");
     }
 
     /// <summary>
-    /// Positions the iterator at the last key <= target key.
+    /// Positions the iterator at the last key &lt;= target key.
     /// </summary>
     public void SeekForPrev(ReadOnlySpan<byte> key)
     {
@@ -83,7 +85,7 @@ public sealed class Iterator : IDisposable
                 result = NativeMethods.tidesdb_iter_seek_for_prev(_handle, keyPtr, (nuint)key.Length);
             }
         }
-        TidesDBException.ThrowIfError(result, "failed to seek for prev");
+        CheckPosition(result, "failed to seek for prev");
     }
 
     /// <summary>
@@ -101,11 +103,7 @@ public sealed class Iterator : IDisposable
     public void Next()
     {
         ThrowIfDisposed();
-        var result = NativeMethods.tidesdb_iter_next(_handle);
-        if (result != 0 && result != (int)ErrorCode.NotFound)
-        {
-            TidesDBException.ThrowIfError(result, "failed to move to next");
-        }
+        CheckPosition(NativeMethods.tidesdb_iter_next(_handle), "failed to move to next");
     }
 
     /// <summary>
@@ -114,25 +112,18 @@ public sealed class Iterator : IDisposable
     public void Prev()
     {
         ThrowIfDisposed();
-        var result = NativeMethods.tidesdb_iter_prev(_handle);
-        if (result != 0 && result != (int)ErrorCode.NotFound)
-        {
-            TidesDBException.ThrowIfError(result, "failed to move to prev");
-        }
+        CheckPosition(NativeMethods.tidesdb_iter_prev(_handle), "failed to move to prev");
     }
 
     /// <summary>
-    /// Gets the current key.
+    /// Gets the current key. Fails with <see cref="ErrorCode.NotFound"/> when not positioned.
     /// </summary>
     public byte[] Key()
     {
         ThrowIfDisposed();
         var result = NativeMethods.tidesdb_iter_key(_handle, out var keyPtr, out var keySize);
         TidesDBException.ThrowIfError(result, "failed to get key");
-
-        var key = new byte[(int)keySize];
-        Marshal.Copy(keyPtr, key, 0, (int)keySize);
-        return key;
+        return NativeBuffer.Take(keyPtr, keySize);
     }
 
     /// <summary>
@@ -145,28 +136,41 @@ public sealed class Iterator : IDisposable
         var result = NativeMethods.tidesdb_iter_key_value(
             _handle, out var keyPtr, out var keySize, out var valuePtr, out var valueSize);
         TidesDBException.ThrowIfError(result, "failed to get key-value pair");
-
-        var key = new byte[(int)keySize];
-        Marshal.Copy(keyPtr, key, 0, (int)keySize);
-
-        var value = new byte[(int)valueSize];
-        Marshal.Copy(valuePtr, value, 0, (int)valueSize);
-
-        return (key, value);
+        return (NativeBuffer.Take(keyPtr, keySize), NativeBuffer.Take(valuePtr, valueSize));
     }
 
     /// <summary>
-    /// Gets the current value.
+    /// Gets the current value. Fails with <see cref="ErrorCode.NotFound"/> when not positioned.
     /// </summary>
     public byte[] Value()
     {
         ThrowIfDisposed();
         var result = NativeMethods.tidesdb_iter_value(_handle, out var valuePtr, out var valueSize);
         TidesDBException.ThrowIfError(result, "failed to get value");
+        return NativeBuffer.Take(valuePtr, valueSize);
+    }
 
-        var value = new byte[(int)valueSize];
-        Marshal.Copy(valuePtr, value, 0, (int)valueSize);
-        return value;
+    /// <summary>
+    /// Gets the current entry's expiry without another lookup.
+    /// </summary>
+    /// <returns>The absolute expiry as a Unix timestamp in seconds, or -1 if the entry never
+    /// expires.</returns>
+    public long Ttl()
+    {
+        ThrowIfDisposed();
+        var result = NativeMethods.tidesdb_iter_ttl(_handle, out var ttl);
+        TidesDBException.ThrowIfError(result, "failed to get ttl");
+        return ttl;
+    }
+
+    // a positioning call that finds no entry reports NOT_FOUND, which is an invalid iterator
+    // rather than an error
+    private static void CheckPosition(int result, string context)
+    {
+        if (result != 0 && result != (int)ErrorCode.NotFound)
+        {
+            TidesDBException.ThrowIfError(result, context);
+        }
     }
 
     private void ThrowIfDisposed()
