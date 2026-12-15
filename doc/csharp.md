@@ -456,7 +456,7 @@ Rolling back to or releasing a savepoint that does not exist fails with `ErrorCo
 
 #### Transaction Reset
 
-`Reset` discards a transaction's state, committed or not, and begins it again at a new isolation level and a fresh snapshot. Iterators still open under it are detached. The `Transaction` object is reused, but this is a convenience rather than an optimisation:
+`Reset` discards a transaction's state, committed or not, and begins it again at a new isolation level and a fresh snapshot. Iterators still open under it are detached. A level outside `IsolationLevel`, such as a cast integer, fails with `ErrorCode.InvalidArgs` and leaves the transaction as it was, and `BeginTransaction` refuses one the same way. The `Transaction` object is reused, but this is a convenience rather than an optimisation:
 
 ```csharp
 using var txn = db.BeginTransaction();
