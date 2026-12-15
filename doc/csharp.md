@@ -13,7 +13,7 @@ If you want to download the source of this document, you can find it [here](http
 
 ## Getting Started
 
-The `TidesDB` NuGet package provides C# bindings for TidesDB, an embeddable key-value storage engine based on a log-structured merge-tree. This release (package 0.7.0) binds **TidesDB 10.3.0**. It is a P/Invoke wrapper over the native `libtidesdb` shared library, which is installed separately.
+The `TidesDB` NuGet package provides C# bindings for TidesDB, an embeddable key-value storage engine based on a log-structured merge-tree. This release (package 0.7.1) binds **TidesDB 10.3.0**. It is a P/Invoke wrapper over the native `libtidesdb` shared library, which is installed separately.
 
 ### Versioning
 
@@ -456,7 +456,7 @@ Rolling back to or releasing a savepoint that does not exist fails with `ErrorCo
 
 #### Transaction Reset
 
-`Reset` discards a transaction's state, committed or not, and begins it again at a new isolation level and a fresh snapshot. Iterators still open under it are detached. The `Transaction` object is reused, but this is a convenience rather than an optimisation:
+`Reset` discards a transaction's state, committed or not, and begins it again at a new isolation level and a fresh snapshot. Iterators still open under it are detached. A level outside `IsolationLevel`, such as a cast integer, fails with `ErrorCode.InvalidArgs` and leaves the transaction as it was, and `BeginTransaction` refuses one the same way. The `Transaction` object is reused, but this is a convenience rather than an optimisation:
 
 ```csharp
 using var txn = db.BeginTransaction();
