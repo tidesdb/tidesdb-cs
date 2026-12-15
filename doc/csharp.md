@@ -13,7 +13,7 @@ If you want to download the source of this document, you can find it [here](http
 
 ## Getting Started
 
-The `TidesDB` NuGet package provides C# bindings for TidesDB, an embeddable key-value storage engine based on a log-structured merge-tree. This release (package 0.7.0) binds **TidesDB 10.3.0**. It is a P/Invoke wrapper over the native `libtidesdb` shared library, which is installed separately.
+The `TidesDB` NuGet package provides C# bindings for TidesDB, an embeddable key-value storage engine based on a log-structured merge-tree. This release (package 0.7.1) binds **TidesDB 10.3.0**. It is a P/Invoke wrapper over the native `libtidesdb` shared library, which is installed separately.
 
 ### Versioning
 
