@@ -26,6 +26,13 @@ public class TidesDBException : Exception
     /// </summary>
     public ErrorCode ErrorCode { get; }
 
+    /// <summary>
+    /// True when the error is transient contention (<see cref="ErrorCode.Locked"/>) and the call
+    /// should be retried. A commit or a prepare that fails this way behind a backup has already
+    /// aborted its transaction, so there the whole transaction is retried.
+    /// </summary>
+    public bool IsRetryable => ErrorCode == ErrorCode.Locked;
+
     public TidesDBException(ErrorCode errorCode, string? context = null)
         : base(FormatMessage(errorCode, context))
     {
@@ -49,13 +56,16 @@ public class TidesDBException : Exception
             ErrorCode.Corruption => "data corruption",
             ErrorCode.Exists => "already exists",
             ErrorCode.Conflict => "transaction conflict",
-            ErrorCode.TooLarge => "key or value too large",
+            ErrorCode.TooLarge => "value too large",
             ErrorCode.MemoryLimit => "memory limit exceeded",
             ErrorCode.InvalidDb => "invalid database handle",
-            ErrorCode.Locked => "database is locked",
+            ErrorCode.Locked => "resource locked, retry",
             ErrorCode.Readonly => "database is read-only",
-            ErrorCode.Busy => "resource busy",
-            ErrorCode.Precondition => "object-store conditional write precondition failed",
+            ErrorCode.TxnExpired => "transaction expired",
+            ErrorCode.NoSpace => "no space left on device",
+            ErrorCode.TxnAborted => "transaction aborted by request",
+            ErrorCode.TooOld => "point in time no longer readable",
+            ErrorCode.RootExecution => "refusing to run as root",
             _ => "unknown error"
         };
 
